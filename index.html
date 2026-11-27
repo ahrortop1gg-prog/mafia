@@ -164,6 +164,9 @@ input::placeholder{color:#7d7369}
 .toast{padding:12px 16px;border-radius:14px;background:var(--panel2);border:1px solid var(--line);font-weight:700;text-align:center;animation:fadein .2s;box-shadow:0 10px 30px rgba(0,0,0,.5)}
 .toast.big{font-size:22px;font-family:"Playfair Display",Georgia,serif;padding:20px}
 .toast.bad{border-color:var(--red);color:#ffc2c9}.toast.good{border-color:var(--green);color:#b8f5dd}.toast.role{border-color:var(--gold);color:#f6dca6}
+.envwarn{margin-top:12px;padding:12px 14px;border-radius:14px;background:rgba(215,38,61,.16);border:1px solid rgba(215,38,61,.5);font-size:14px;text-align:left}
+.hostnote{margin-bottom:12px;padding:10px 12px;border-radius:12px;background:rgba(227,176,75,.1);border:1px solid rgba(227,176,75,.35);font-size:13px;color:#f1d39a}
+.mbox ol{padding-left:20px;margin:8px 0}.mbox li{margin:4px 0}
 .connbar{position:fixed;top:0;left:0;right:0;z-index:60;background:var(--red);color:#fff;text-align:center;font-weight:800;padding:calc(8px + var(--safe-t)) 10px 8px}
 .loading{position:fixed;inset:0;display:grid;place-items:center;font-family:"Playfair Display",Georgia,serif;font-size:22px;color:var(--gold)}
 @media(max-width:600px){.phase{font-size:16px}.timer{font-size:22px;min-width:62px;padding:4px 6px}.tools{gap:4px}.ibtn{width:42px;height:42px}.subtitle{top:calc(126px + var(--safe-t));font-size:17px}.rolebtn{top:calc(70px + var(--safe-t))}}
@@ -184,6 +187,7 @@ input::placeholder{color:#7d7369}
       <div class="or">или войти по коду</div>
       <div class="joinrow"><input id="codeIn" maxlength="4" placeholder="КОД" autocomplete="off" inputmode="latin"><button id="bJoin" class="btn">Войти</button></div>
     </div>
+    <div id="envWarn" class="envwarn hidden"></div>
     <p class="foot">До 16 игроков · голосовой чат · ведущий озвучивает игру<br><button id="bRules0" class="linkbtn">Правила и роли</button></p>
   </div>
 </div>
@@ -218,12 +222,21 @@ input::placeholder{color:#7d7369}
 <div id="conn" class="connbar hidden">Связь потеряна — переподключаемся…</div>
 
 <script>
-/* Настройки связи (необязательно, по умолчанию всё работает через бесплатный сервер PeerJS).
-   turn — если у части игроков не слышно голос: бесплатные данные дают metered.ca или expressturn.com, например
-          turn: { urls: 'turn:global.relay.metered.ca:80', username: 'ЛОГИН', credential: 'ПАРОЛЬ' }
-   peer — свой сервер соединений PeerJS, если бесплатный тормозит, например
-          peer: { host: 'my-peer.example.com', port: 443, path: '/', secure: true } */
-const CONFIG = { turn: null, peer: null };
+/* Настройки связи.
+   turnApi — ссылка на ключ TURN-сервера Metered (бесплатно 20 ГБ в месяц). Нужна, чтобы голос работал через мобильный интернет.
+             Пример: 'https://ваше-имя.metered.live/api/v1/turn/credentials?apiKey=ВАШ_КЛЮЧ'
+   turn    — либо готовые данные любого TURN-сервера, например
+             [{ urls: 'turn:global.relay.metered.ca:443?transport=tcp', username: 'ЛОГИН', credential: 'ПАРОЛЬ' }]
+   brokers — свои MQTT-серверы для игровых данных (обычно не нужно). */
+const CONFIG = { turnApi: '', brokers: null,
+  // TURN-сервер Metered (бесплатно 50 ГБ в месяц)
+  turn: [
+  { urls: 'stun:stun.relay.metered.ca:80' },
+  { urls: 'turn:global.relay.metered.ca:80', username: '6997cbd6f865526b8a15ef28', credential: 'WypZZRfimoUSqpyL' },
+  { urls: 'turn:global.relay.metered.ca:80?transport=tcp', username: '6997cbd6f865526b8a15ef28', credential: 'WypZZRfimoUSqpyL' },
+  { urls: 'turn:global.relay.metered.ca:443', username: '6997cbd6f865526b8a15ef28', credential: 'WypZZRfimoUSqpyL' },
+  { urls: 'turns:global.relay.metered.ca:443?transport=tcp', username: '6997cbd6f865526b8a15ef28', credential: 'WypZZRfimoUSqpyL' }
+] };
 </script>
 <script>
 /* ===== Движок правил «Мафия» (работает у хоста комнаты) ===== */
@@ -337,7 +350,7 @@ class Game {
   /* ---------- лобби ---------- */
   addPlayer(id, name, peerId, look) {
     const known = this.byId(id);
-    if (known) { known.connected = true; known.peerId = peerId; if (look && this.phase === 'lobby') known.look = cleanLook(look); this.changed(); return { ok: true, rejoin: true }; }
+    if (known) { known.connected = true; known.offlineAt = 0; known.peerId = peerId; if (look && this.phase === 'lobby') known.look = cleanLook(look); this.changed(); return { ok: true, rejoin: true }; }
     if (this.phase !== 'lobby') return { ok: false, reason: 'Игра уже идёт — дождитесь следующей партии.' };
     if (this.players.length >= MAX_PLAYERS) return { ok: false, reason: 'В комнате уже 16 игроков.' };
     name = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 16) || 'Игрок';
@@ -350,14 +363,21 @@ class Game {
     this.changed();
     return { ok: true };
   }
-  setConnected(id, on, peerId) {
+  setConnected(id, on, left) {
     const p = this.byId(id); if (!p) return;
-    if (!on && this.phase === 'lobby' && id !== this.hostId) {
+    if (!on && left && this.phase === 'lobby' && id !== this.hostId) {
       this.players = this.players.filter(x => x.id !== id);
       this.players.forEach((x, i) => { x.seat = i; x.color = COLORS[i % COLORS.length]; });
-    } else { p.connected = on; if (peerId) p.peerId = peerId; }
+    } else { p.connected = on; p.offlineAt = on ? 0 : this.now(); }
     this.changed();
     this.checkAllReady();
+  }
+  // в лобби игрок без связи дольше 90 секунд убирается сам
+  pruneLobby() {
+    if (this.phase !== 'lobby') return;
+    const now = this.now(), n = this.players.length;
+    this.players = this.players.filter(p => p.connected || p.id === this.hostId || now - (p.offlineAt || now) < 90000);
+    if (this.players.length !== n) { this.players.forEach((x, i) => { x.seat = i; x.color = COLORS[i % COLORS.length]; }); this.changed(); }
   }
   setLook(id, look) {
     const p = this.byId(id); if (!p || this.phase !== 'lobby') return;
@@ -393,6 +413,8 @@ class Game {
     const n = this.players.length, need = this.roleList().length;
     if (n < MIN_PLAYERS) return { ok: false, reason: `Нужно минимум ${MIN_PLAYERS} игрока (сейчас ${n}).` };
     if (need > n) return { ok: false, reason: `Ролей ${need}, а игроков ${n}. Отключите часть ролей или дождитесь игроков.` };
+    const off = this.players.find(p => !p.connected);
+    if (off) return { ok: false, reason: `${off.name} сейчас не на связи. Подождите или уберите игрока из лобби.` };
     const mafia = this.settings.mafiaCount + (this.settings.boss ? 1 : 0);
     if (mafia * 2 >= n) return { ok: false, reason: 'Мафии слишком много для такого числа игроков.' };
     return { ok: true };
@@ -611,7 +633,7 @@ class Game {
   }
   morning() {
     this.bump();
-    this.phase = 'morning'; this.sub = null; this.stepState = null; this.deadline = 0;
+    this.phase = 'morning'; this.sub = null; this.stepState = null; this.deadline = 0; this.morningDone = false;
     const r = this.resolveNight();
     this.lastResult = { deaths: [...r.deaths.keys()], noVote: [...r.noVote] };
     let ms = this.say('Наступает утро. Город просыпается.');
@@ -619,7 +641,7 @@ class Game {
     this.changed();
     this.later(ms + 700, () => {
       const dead = [...r.deaths.entries()].map(([s, cause]) => ({ id: this.bySeat(s).id, cause }));
-      this.killMany(dead);
+      this.killMany(dead); this.morningDone = true;
       let t;
       if (!dead.length) t = 'Этой ночью никто не погиб.';
       else {
@@ -676,9 +698,10 @@ class Game {
     this.deadline = this.dl(25000);
     this.say(`${p.name} оказался Смертником и может забрать кого-то с собой.`);
     this.sfx('fuse');
-    this.later(25300, () => { const ms = this.say('Смертник ушёл один.'); this.revengeId = null; this.later(ms, () => this.afterDeaths(ctx)); });
+    this.later(25300, () => this.revengeTimeout());
     this.changed();
   }
+  revengeTimeout() { const ctx = this.revengeCtx; const ms = this.say('Смертник ушёл один.'); this.revengeId = null; this.later(ms, () => this.afterDeaths(ctx)); }
   revengeAct(p, a) {
     if (!p || p.id !== this.revengeId) return;
     const t = a && a.target != null ? Number(a.target) : null;
@@ -776,6 +799,32 @@ class Game {
   }
   newGame(byId) { if (byId !== this.hostId) return; this.toLobby(); this.changed(); }
 
+  /* ---------- сохранение и восстановление (если вкладку хоста перезагрузили) ---------- */
+  serialize() {
+    const F = ['players', 'hostId', 'settings', 'phase', 'sub', 'stepState', 'day', 'deadline', 'night', 'votes', 'revengeQueue', 'revengeId', 'revengeCtx', 'winner', 'log', 'lastResult', 'morningDone'];
+    const o = {}; F.forEach(k => { o[k] = this[k]; }); o.ready = [...this.ready]; return JSON.parse(JSON.stringify(o));
+  }
+  restore(o) {
+    Object.assign(this, o); this.ready = new Set(o.ready || []);
+    this.players.forEach(p => { if (p.id !== this.hostId) { p.connected = false; p.offlineAt = this.now(); } else p.connected = true; });
+    this.resume();
+  }
+  at(ms, fn) { const tk = this.token; this.schedule(Math.max(0, ms), () => { if (tk === this.token) fn(); }); }
+  resume() {
+    this.bump();
+    const left = Math.max(1500, this.deadline ? this.deadline - this.now() : 1500);
+    switch (this.phase) {
+      case 'deal': this.at(left, () => this.startNight()); break;
+      case 'night': if (this.stepState === 'active') this.at(left, () => this.timeoutStep()); else this.at(1500, () => this.nextStep()); break;
+      case 'morning': if (this.morningDone) this.at(1500, () => this.afterDeaths('morning')); else this.at(1000, () => this.morning()); break;
+      case 'revenge': this.at(left, () => this.revengeTimeout()); break;
+      case 'day': this.at(left, () => this.startVote()); break;
+      case 'vote': this.at(left, () => this.finishVote()); break;
+      case 'voteResult': this.at(1500, () => this.afterDeaths('vote')); break;
+    }
+    this.changed();
+  }
+
   /* ---------- что видит каждый игрок ---------- */
   view(id) {
     const me = this.byId(id), now = this.now();
@@ -793,7 +842,7 @@ class Game {
     });
     const v = { phase: this.phase, sub: this.sub, stepState: this.stepState, day: this.day,
       endsIn: this.deadline ? Math.max(0, this.deadline - now) : 0,
-      settings: this.settings, hostId: this.hostId, players, log: this.log.slice(-30), winner: this.winner,
+      settings: this.settings, hostId: this.hostId, players, winner: this.winner,
       canStart: this.phase === 'lobby' ? this.canStart() : null, roleCount: this.roleList().length };
     if (this.phase === 'vote' || this.phase === 'voteResult') v.votes = Object.assign({}, this.votes);
     if (this.phase === 'revenge') v.revengeSeat = this.byId(this.revengeId) ? this.byId(this.revengeId).seat : null;
@@ -921,35 +970,38 @@ const Sound = (() => {
 })();
 
 const Narrator = (() => {
-  let voice = null, enabled = true, speaking = 0, onChange = () => {};
+  let voice = null, enabled = true, until = 0, tok = 0;
   const synth = window.speechSynthesis;
   function pickVoice() {
     if (!synth) return;
-    const vs = synth.getVoices().filter(v => /^ru/i.test(v.lang));
+    let vs = []; try { vs = synth.getVoices().filter(v => /^ru/i.test(v.lang)); } catch (e) {}
     const pref = [/google/i, /milena/i, /yuri/i, /natural/i, /microsoft/i];
     voice = null;
     for (const r of pref) { voice = vs.find(v => r.test(v.name)); if (voice) break; }
     if (!voice) voice = vs[0] || null;
   }
-  if (synth) { pickVoice(); synth.onvoiceschanged = pickVoice; }
+  if (synth) { pickVoice(); try { synth.onvoiceschanged = pickVoice; } catch (e) {} }
   return {
     get available() { return !!(synth && voice); },
     get enabled() { return enabled; },
-    set enabled(v) { enabled = v; if (!v && synth) synth.cancel(); },
-    onChange(fn) { onChange = fn; },
+    set enabled(v) { enabled = v; if (!v && synth) { try { synth.cancel(); } catch (e) {} until = 0; } },
+    onChange() {},
     unlock() { if (!synth) return; try { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; synth.speak(u); } catch (e) {} },
     speak(text) {
       if (!enabled || !synth) return;
-      if (!voice) pickVoice();
-      const u = new SpeechSynthesisUtterance(text);
-      u.lang = 'ru-RU'; if (voice) u.voice = voice; u.rate = 1.0; u.pitch = 0.85; u.volume = Math.min(1, Sound.volume + 0.2);
-      u.onstart = () => { speaking++; onChange(); };
-      u.onend = u.onerror = () => { speaking = Math.max(0, speaking - 1); onChange(); };
-      synth.speak(u);
-      // Chrome иногда «засыпает» на длинной очереди
-      if (synth.paused) synth.resume();
+      try {
+        if (!voice) pickVoice();
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = 'ru-RU'; if (voice) u.voice = voice; u.rate = 1.0; u.pitch = 0.85; u.volume = Math.min(1, Sound.volume + 0.2);
+        // пока ведущий говорит, микрофон приглушается; длительность ограничена оценкой, чтобы микрофон не «залип»
+        const t = ++tok, est = 1200 + String(text).length * 85;
+        until = Math.max(until, performance.now() + est);
+        u.onend = u.onerror = () => { if (t === tok) until = 0; };
+        synth.speak(u);
+        if (synth.paused) synth.resume();
+      } catch (e) { until = 0; }
     },
-    get speaking() { return speaking > 0 || (synth && synth.speaking); },
+    get speaking() { return performance.now() < until; },
   };
 })();
 
@@ -1129,63 +1181,236 @@ const RoleArt = (() => {
   };
 })();
 
-/* ===== Сеть (PeerJS): хост комнаты ведёт игру, остальные подключаются ===== */
+/* ===== Сеть: игровые данные через публичные MQTT-серверы (WebSocket, работает в мобильных сетях),
+   всё содержимое зашифровано (ECDH + AES-GCM); голос — WebRTC с сигнализацией через тот же канал ===== */
 const QS = new URLSearchParams(location.search);
-const ROOM_PREFIX = 'ymmafia-';
-function peerOptions() {
-  const o = { debug: 1 };
-  const ps = QS.get('ps');
-  if (ps) { const [host, port] = ps.split(':'); Object.assign(o, { host, port: Number(port) || 9000, path: '/', secure: false }); }
-  if (CONFIG.peer && CONFIG.peer.host) Object.assign(o, CONFIG.peer);
-  if (QS.get('ice') === 'none') o.config = { iceServers: [] };
-  else if (CONFIG.turn && CONFIG.turn.urls) o.config = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }, CONFIG.turn] };
-  return o;
+const ROOM_PREFIX = 'ymm3/';
+const BROKERS = QS.get('mq') ? QS.get('mq').split(',') : ((CONFIG.brokers && CONFIG.brokers.length) ? CONFIG.brokers : [
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt',
+  'wss://mqtt.eclipseprojects.io:443/mqtt',
+  'wss://test.mosquitto.org:8081/mqtt',
+]);
+const te = new TextEncoder(), td = new TextDecoder();
+const B64 = {
+  enc(u8) { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); },
+  dec(str) { const s = atob(str), u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u; },
+};
+const rnd = n => { const a = 'abcdefghijklmnopqrstuvwxyz0123456789', r = new Uint32Array(n); crypto.getRandomValues(r); let s = ''; r.forEach(x => { s += a[x % 36]; }); return s; };
+const CODE_ABC = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+// первая буква кода указывает, к какому серверу подключаться в первую очередь
+const brokerOf = code => Math.max(0, CODE_ABC.indexOf(String(code || '')[0])) % BROKERS.length;
+function newCode(bi) {
+  const r = new Uint32Array(4); crypto.getRandomValues(r); let s = '';
+  r.forEach(x => { s += CODE_ABC[x % 32]; });
+  const firsts = [...CODE_ABC].filter((ch, i) => i % BROKERS.length === (bi || 0));
+  return firsts[r[0] % firsts.length] + s.slice(1);
 }
-function newCode() { const a = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let s = ''; const r = new Uint32Array(4); crypto.getRandomValues(r); r.forEach(x => { s += a[x % a.length]; }); return s; }
 
+/* --- минимальный клиент MQTT 3.1.1 поверх WebSocket (QoS 0) --- */
+class MQ {
+  constructor(url) { this.url = url; this.cid = 'ym' + rnd(18); this.subs = new Set(); this.onMsg = () => {}; this.onState = () => {}; this.ok = false; this.closed = false; this.buf = new Uint8Array(0); this.pid = 1; this.queue = []; this.backoff = 1000; this.lastIn = 0; }
+  start(timeout) {
+    return new Promise(res => { this._res = res; this._open(); this._t = setTimeout(() => { if (this._res) { this._res(false); this._res = null; } }, timeout || 8000); });
+  }
+  _open() {
+    if (this.closed) return;
+    let ws; try { ws = new WebSocket(this.url, ['mqtt']); } catch (e) { this.ws = null; return this._retry(); }
+    this.ws = ws; ws.binaryType = 'arraybuffer'; this.buf = new Uint8Array(0);
+    ws.onopen = () => this._send(this._pkt(0x10, this._str('MQTT'), Uint8Array.of(4, 0x02, 0, 30), this._str(this.cid)));
+    ws.onmessage = e => { this.lastIn = Date.now(); if (e.data instanceof ArrayBuffer) this._feed(new Uint8Array(e.data)); };
+    ws.onclose = ws.onerror = () => { if (this.ws === ws) this._lost(); };
+  }
+  _lost() {
+    const was = this.ok; this.ok = false;
+    const ws = this.ws; this.ws = null; try { ws && ws.close(); } catch (e) {}
+    clearInterval(this._ping);
+    if (was) this.onState(false);
+    this._retry();
+  }
+  _retry() { if (this.closed) return; clearTimeout(this._rt); this._rt = setTimeout(() => this._open(), this.backoff); this.backoff = Math.min(this.backoff * 1.6, 8000); }
+  _str(s) { const b = te.encode(s), o = new Uint8Array(2 + b.length); o[0] = b.length >> 8; o[1] = b.length & 255; o.set(b, 2); return o; }
+  _pkt(type, ...parts) {
+    const len = parts.reduce((a, p) => a + p.length, 0), hdr = [type]; let x = len;
+    do { let d = x % 128; x = Math.floor(x / 128); if (x > 0) d |= 128; hdr.push(d); } while (x > 0);
+    const out = new Uint8Array(hdr.length + len); out.set(hdr, 0); let o = hdr.length;
+    parts.forEach(p => { out.set(p, o); o += p.length; }); return out;
+  }
+  _subPkt(t) { const id = (this.pid++ & 0xffff) || 1; return this._pkt(0x82, Uint8Array.of(id >> 8, id & 255), this._str(t), Uint8Array.of(0)); }
+  _feed(chunk) {
+    const b = new Uint8Array(this.buf.length + chunk.length); b.set(this.buf); b.set(chunk, this.buf.length); this.buf = b;
+    for (;;) {
+      if (this.buf.length < 2) return;
+      let mul = 1, len = 0, i = 1, byte;
+      do { if (i >= this.buf.length) return; byte = this.buf[i++]; len += (byte & 127) * mul; mul *= 128; if (i > 5) return this._lost(); } while (byte & 128);
+      if (this.buf.length < i + len) return;
+      const type = this.buf[0], body = this.buf.slice(i, i + len);
+      this.buf = this.buf.slice(i + len);
+      this._handle(type, body);
+    }
+  }
+  _handle(type, body) {
+    const t = type >> 4;
+    if (t === 2) {
+      if (body[1] !== 0) return this._lost();
+      this.ok = true; this.backoff = 1000; clearTimeout(this._t);
+      this.subs.forEach(s => this._send(this._subPkt(s)));
+      const q = this.queue; this.queue = []; q.forEach(p => this._send(p));
+      clearInterval(this._ping);
+      this._ping = setInterval(() => { if (Date.now() - this.lastIn > 50000) return this._lost(); this._send(Uint8Array.of(0xC0, 0)); }, 20000);
+      this.onState(true);
+      if (this._res) { this._res(true); this._res = null; }
+    } else if (t === 3) {
+      const qos = (type >> 1) & 3, tl = (body[0] << 8) | body[1], topic = td.decode(body.subarray(2, 2 + tl)); let o = 2 + tl;
+      if (qos > 0) { const id = (body[o] << 8) | body[o + 1]; o += 2; if (qos === 1) this._send(Uint8Array.of(0x40, 2, id >> 8, id & 255)); }
+      try { this.onMsg(topic, body.subarray(o)); } catch (e) { console.warn(e); }
+    }
+  }
+  _send(p) { if (this.ws && this.ws.readyState === 1) { try { this.ws.send(p); return true; } catch (e) {} } return false; }
+  sub(t) { this.subs.add(t); if (this.ok) this._send(this._subPkt(t)); }
+  pub(t, str) { const p = this._pkt(0x30, this._str(t), te.encode(str)); if (this.ok) this._send(p); else if (this.queue.length < 40) this.queue.push(p); }
+  nudge() { if (!this.ok && !this.closed) { clearTimeout(this._rt); this.backoff = 1000; if (!this.ws) this._open(); } }
+  close() { this.closed = true; clearInterval(this._ping); clearTimeout(this._rt); clearTimeout(this._t); try { if (this.ok) this._send(Uint8Array.of(0xE0, 0)); this.ws && this.ws.close(); } catch (e) {} this.ws = null; this.ok = false; }
+}
+
+/* --- набор брокеров: хост держит все сразу, игрок — первый ответивший --- */
+class Bus {
+  constructor() { this.list = []; this.subs = new Set(); this.onMsg = () => {}; this.onState = () => {}; this.okFlag = false; }
+  _mk(url) { const m = new MQ(url); m.onMsg = (t, p) => this.onMsg(t, p, m); m.onState = () => this._st(); this.subs.forEach(s => m.sub(s)); return m; }
+  _st() { const ok = this.list.some(m => m.ok); if (ok !== this.okFlag) { this.okFlag = ok; this.onState(ok); } }
+  get ok() { return this.list.some(m => m.ok); }
+  // хост: подключается ко всем серверам; возвращает номер первого ответившего (или -1)
+  async openAll(urls) {
+    this.list = urls.map(u => this._mk(u));
+    return new Promise(res => {
+      let left = this.list.length, done = false;
+      this.list.forEach((m, i) => m.start(9000).then(ok => { left--; if (ok && !done) { done = true; res(i); } else if (!left && !done) res(-1); }));
+    });
+  }
+  // игрок: сначала сервер комнаты, остальные — если тот не ответил за 2,5 с
+  async race(urls, pref) {
+    const cand = urls.map(u => this._mk(u));
+    const win = await new Promise(res => {
+      let left = cand.length, done = false;
+      const go = m => m.start(9000).then(ok => { left--; if (ok && !done) { done = true; res(m); } else if (!left && !done) res(null); });
+      cand.forEach((m, i) => { if (i === (pref || 0)) go(m); else setTimeout(() => { if (done) { left--; return; } go(m); }, 2500); });
+    });
+    cand.forEach(m => { if (m !== win) m.close(); });
+    this.list = win ? [win] : [];
+    if (win) { this.okFlag = true; }
+    return !!win;
+  }
+  sub(t) { this.subs.add(t); this.list.forEach(m => m.sub(t)); }
+  pub(t, s, only) {
+    if (only && only.size) { let sent = false; this.list.forEach(m => { if (only.has(m.url) && m.ok) { m.pub(t, s); sent = true; } }); if (sent) return; }
+    this.list.forEach(m => m.pub(t, s));
+  }
+  get url() { const m = this.list.find(x => x.ok) || this.list[0]; return m ? m.url : ''; }
+  nudge() { this.list.forEach(m => m.nudge()); }
+  close() { this.list.forEach(m => m.close()); this.list = []; }
+}
+
+/* --- шифрование --- */
+const Crypt = {
+  get ok() { return !!(window.crypto && crypto.subtle && window.TextEncoder); },
+  pair: x => crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, !!x, ['deriveKey']),
+  async privJwk(kp) { return crypto.subtle.exportKey('jwk', kp.privateKey); },
+  async fromJwk(jwk) { return { privateKey: await crypto.subtle.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveKey']) }; },
+  async pubB64(kp) { return B64.enc(new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey))); },
+  async derive(kp, pubB64) {
+    const pub = await crypto.subtle.importKey('raw', B64.dec(pubB64), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+    return crypto.subtle.deriveKey({ name: 'ECDH', public: pub }, kp.privateKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  },
+  newKey: () => crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']),
+  async exportKey(k) { return B64.enc(new Uint8Array(await crypto.subtle.exportKey('raw', k))); },
+  importKey: s => crypto.subtle.importKey('raw', B64.dec(s), 'AES-GCM', false, ['encrypt', 'decrypt']),
+  async enc(k, obj) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, te.encode(JSON.stringify(obj))));
+    const o = new Uint8Array(12 + ct.length); o.set(iv); o.set(ct, 12); return B64.enc(o);
+  },
+  async dec(k, s) { const u = B64.dec(s); const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: u.subarray(0, 12) }, k, u.subarray(12)); return JSON.parse(td.decode(pt)); },
+};
+const NO_CRYPTO = 'Этот браузер не поддерживает защищённое соединение. Откройте ссылку в Chrome или Safari (не во встроенном браузере приложения).';
+
+/* ===== Хост: ведёт игру ===== */
 class HostNet {
-  constructor(myId, name, h) { this.myId = myId; this.name = name; this.h = h; this.conns = new Map(); this.flushT = null; this.tries = 0; }
-  start() {
-    this.code = newCode();
-    const peer = this.peer = new Peer(ROOM_PREFIX + this.code, peerOptions());
-    peer.on('open', id => {
-      this.game = new MafiaEngine.Game({ emit: (t, p) => this.onEmit(t, p), speed: Number(QS.get('speed')) || 1 });
-      this.game.addPlayer(this.myId, this.name, id, this.look);
-      this.h.onOpen(this.code, peer);
-      this.flush();
-      this.hb = setInterval(() => this.heartbeat(), 4000);
-    });
-    peer.on('connection', c => this.accept(c));
-    peer.on('disconnected', () => { setTimeout(() => { try { if (!peer.destroyed) peer.reconnect(); } catch (e) {} }, 1500); });
-    peer.on('error', e => {
-      if (e.type === 'unavailable-id' && this.tries++ < 5) { peer.destroy(); return this.start(); }
-      if (['peer-unavailable'].includes(e.type)) return;
-      if (!this.game) this.h.onError('Не удалось создать комнату: ' + (e.type === 'network' || e.type === 'server-error' ? 'нет связи с сервером' : e.type));
-    });
+  constructor(myId, name, h) { this.myId = myId; this.name = name; this.h = h; this.peers = new Map(); this.flushT = null; this.bchain = Promise.resolve(); this.ready = false; }
+  async start(saved) {
+    if (!Crypt.ok) return this.h.onError(NO_CRYPTO);
+    try {
+      if (saved) {
+        this.code = saved.code; this.kp = await Crypt.fromJwk(saved.jwk); this.jwk = saved.jwk; this.pub = saved.pub;
+        this.roomKeyB64 = saved.roomKey; this.roomKey = await Crypt.importKey(saved.roomKey);
+      } else {
+        this.kp = await Crypt.pair(true); this.pub = await Crypt.pubB64(this.kp); this.jwk = await Crypt.privJwk(this.kp);
+        this.roomKey = await Crypt.newKey(); this.roomKeyB64 = await Crypt.exportKey(this.roomKey);
+      }
+    } catch (e) { return this.h.onError(NO_CRYPTO); }
+    this.bus = new Bus();
+    this.bus.onMsg = (t, p, mq) => this.onRaw(t, p, mq);
+    this.bus.onState = ok => { this.h.onStatus(ok ? 'ok' : 'reconnecting'); if (ok) this.flush(); };
+    const first = await this.bus.openAll(BROKERS);
+    if (first < 0) { this.bus.close(); return this.h.onError('Нет связи с игровыми серверами. Проверьте интернет и попробуйте ещё раз.'); }
+    if (!this.code) this.code = newCode(first);
+    this.P = ROOM_PREFIX + this.code + '/';
+    this.bus.sub(this.P + 'h'); this.bus.sub(this.P + 'v/#');
+    this.game = new MafiaEngine.Game({ emit: (t, p) => this.onEmit(t, p), speed: Number(QS.get('speed')) || 1 });
+    if (saved) {
+      for (const [id, pub] of saved.peers || []) {
+        try { this.peers.set(id, { key: await Crypt.derive(this.kp, pub), pubKey: pub, lastSeen: Date.now(), online: false, chain: Promise.resolve(), inChain: Promise.resolve() }); } catch (e) {}
+      }
+      this.game.restore(saved.game);
+      this.game.players.forEach(p => { if (p.id === this.myId) { p.connected = true; } });
+      this.broadcast({ t: 'hostback' });
+    } else this.game.addPlayer(this.myId, this.name, null, this.look);
+    this.ready = true;
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') this.save(true); });
+    this.h.onOpen(this.code, this);
+    this.flush();
+    this.lastBeat = Date.now();
+    this.hb = setInterval(() => this.heartbeat(), 4000);
+    this.resync = setInterval(() => this.flush(), 15000);
   }
-  accept(c) {
-    c.on('data', m => this.onMsg(c, m));
-    c.on('close', () => this.onClose(c));
-    c.on('error', () => this.onClose(c));
-  }
-  onMsg(c, m) {
-    if (!m || typeof m !== 'object') return;
-    c.lastSeen = Date.now();
-    if (m.t === 'hello') {
-      const id = String(m.id || '').slice(0, 40); if (!id) return;
-      const res = this.game.addPlayer(id, m.name, c.peer, m.look);
-      if (!res.ok) { c.send({ t: 'reject', reason: res.reason }); setTimeout(() => c.close(), 600); return; }
-      const old = this.conns.get(id); if (old && old !== c) { old._replaced = true; try { old.close(); } catch (e) {} }
-      c.pid = id; this.conns.set(id, c);
-      c.send({ t: 'welcome', id, code: this.code });
-      this.h.onSfx('join');
-      this.flush();
+  onRaw(topic, payload, mq) {
+    if (topic.startsWith(this.P + 'v/')) {
+      const to = topic.slice(this.P.length + 2);
+      if (to === this.myId) { let m; try { m = JSON.parse(td.decode(payload)); } catch (e) { return; } if (m && m.d) Crypt.dec(this.roomKey, m.d).then(v => this.h.onVoice(v)).catch(() => {}); return; }
+      // голосовой сигнал между игроками на разных серверах — пересылаем на сервер получателя
+      const p = this.peers.get(to);
+      if (p && p.broker && mq && p.broker !== mq.url) this.bus.pub(topic, td.decode(payload), new Set([p.broker]));
       return;
     }
-    if (c.pid) this.handle(c.pid, m);
+    let m; try { m = JSON.parse(td.decode(payload)); } catch (e) { return; }
+    if (!m || topic !== this.P + 'h') return;
+    if (m.b) { const p = this.peers.get(m.id); if (p) p.broker = m.b; }
+    if (m.k === 'hello') this.onHello(m);
+    else if (m.k === 'm') this.onSealed(m);
+  }
+  async onHello(m) {
+    const id = String(m.id || ''); if (!/^[a-z0-9]{6,40}$/i.test(id) || typeof m.pub !== 'string' || id === this.myId) return;
+    let key; try { key = await Crypt.derive(this.kp, m.pub); } catch (e) { return; }
+    const known = !!this.game.byId(id);
+    const res = this.game.addPlayer(id, m.name, null, m.look);
+    if (!res.ok) { this.bus.pub(this.P + 'c/' + id, JSON.stringify({ k: 'reject', reason: res.reason }), m.b ? new Set([m.b]) : null); return; }
+    const old = this.peers.get(id);
+    const p = { key, pubKey: m.pub, broker: m.b, lastSeen: Date.now(), online: true, chain: old ? old.chain : Promise.resolve(), inChain: Promise.resolve() };
+    this.peers.set(id, p);
+    this.sendTo(id, { t: 'welcome', id, code: this.code, roomKey: this.roomKeyB64 }, true);
+    if (!known) this.h.onSfx('join');
+    this.flush();
+  }
+  onSealed(m) {
+    const p = this.peers.get(m.id);
+    if (!p) { if (typeof m.id === 'string') this.bus.pub(this.P + 'c/' + m.id, JSON.stringify({ k: 'rehello' })); return; }
+    p.inChain = p.inChain.then(() => Crypt.dec(p.key, m.d)).then(msg => {
+      p.lastSeen = Date.now();
+      if (!p.online) { p.online = true; this.game.setConnected(m.id, true); }
+      this.handle(m.id, msg);
+    }).catch(() => {});
   }
   handle(id, m) {
-    const g = this.game;
+    const g = this.game; if (!m) return;
     switch (m.t) {
       case 'act': g.act(id, m.a || {}); break;
       case 'ready': g.setReady(id); break;
@@ -1195,182 +1420,288 @@ class HostNet {
       case 'kick': g.kick(id, m.target); break;
       case 'next': g.forceNext(id); break;
       case 'newgame': g.newGame(id); break;
-      case 'leave': { const c = this.conns.get(id); if (c) { this.conns.delete(id); try { c.close(); } catch (e) {} } g.setConnected(id, false); break; }
-      case 'ping': { const c = this.conns.get(id); if (c && c.open) c.send({ t: 'pong' }); break; }
+      case 'sync': this.flushOne(id); break;
+      case 'leave': { const p = this.peers.get(id); if (p) p.online = false; g.setConnected(id, false, true); break; }
     }
   }
   send(m) { this.handle(this.myId, m); }
-  onClose(c) {
-    if (c._replaced || !c.pid) return;
-    if (this.conns.get(c.pid) === c) { this.conns.delete(c.pid); this.game.setConnected(c.pid, false); }
+  sendVoice(toId, msg) { const p = this.peers.get(toId); this.bchain = this.bchain.then(async () => this.bus.pub(this.P + 'v/' + toId, JSON.stringify({ d: await Crypt.enc(this.roomKey, msg) }), p && p.broker ? new Set([p.broker]) : null)).catch(() => {}); }
+  usedBrokers() { const s = new Set(); this.peers.forEach(p => { if (p.online && p.broker) s.add(p.broker); }); return s; }
+  sendTo(id, msg, welcome) {
+    const p = this.peers.get(id); if (!p) return;
+    p.chain = p.chain.then(async () => {
+      const d = await Crypt.enc(p.key, msg);
+      this.bus.pub(this.P + 'c/' + id, JSON.stringify(welcome ? { k: 'w', pub: this.pub, d } : { k: 'm', d }), p.broker ? new Set([p.broker]) : null);
+    }).catch(() => {});
   }
+  broadcast(msg) { this.bchain = this.bchain.then(async () => this.bus.pub(this.P + 'a', JSON.stringify({ d: await Crypt.enc(this.roomKey, msg) }), this.usedBrokers())).catch(() => {}); }
   heartbeat() {
-    const now = Date.now();
-    this.conns.forEach(c => {
-      if (c.open) c.send({ t: 'ping' });
-      if (now - (c.lastSeen || now) > 16000) { try { c.close(); } catch (e) {} this.onClose(c); }
-    });
+    const now = Date.now(), gap = now - this.lastBeat; this.lastBeat = now;
+    // если телефон хоста «засыпал» (свернули игру), никого не выкидываем — даём всем время вернуться
+    if (gap > 9000) { this.peers.forEach(p => { p.lastSeen = now; }); this.bus.nudge(); }
+    this.broadcast({ t: 'hb' });
+    this.peers.forEach((p, id) => { if (p.online && now - p.lastSeen > 25000) { p.online = false; this.game.setConnected(id, false); } });
+    this.game.pruneLobby();
   }
-  sendTo(id, m) { const c = this.conns.get(id); if (c && c.open) c.send(m); }
-  sendAll(m) { this.conns.forEach(c => { if (c.open) c.send(m); }); }
   onEmit(t, p) {
-    if (t === 'update') { if (!this.flushT) this.flushT = setTimeout(() => this.flush(), 15); return; }
-    if (t === 'say') { this.sendAll({ t: 'say', text: p.text }); this.h.onSay(p.text); return; }
-    if (t === 'sfx') { this.sendAll({ t: 'sfx', name: p.name }); this.h.onSfx(p.name); return; }
+    if (t === 'update') { if (!this.flushT) this.flushT = setTimeout(() => this.flush(), 30); this.save(); return; }
+    if (t === 'say') { this.broadcast({ t: 'say', text: p.text }); this.h.onSay(p.text); return; }
+    if (t === 'sfx') { this.broadcast({ t: 'sfx', name: p.name }); this.h.onSfx(p.name); return; }
     if (t === 'private') { if (p.id === this.myId) this.h.onPrivate(p); else this.sendTo(p.id, { t: 'private', text: p.text, kind: p.kind }); return; }
-    if (t === 'kicked') { this.sendTo(p.id, { t: 'kicked' }); const c = this.conns.get(p.id); if (c) { this.conns.delete(p.id); setTimeout(() => { try { c.close(); } catch (e) {} }, 400); } }
+    if (t === 'kicked') { this.sendTo(p.id, { t: 'kicked' }); this.peers.delete(p.id); }
   }
+  flushOne(id) { if (this.game && this.game.byId(id)) this.sendTo(id, { t: 'view', v: this.game.view(id) }); }
   flush() {
     clearTimeout(this.flushT); this.flushT = null;
     if (!this.game) return;
-    this.conns.forEach((c, id) => { if (c.open) c.send({ t: 'view', v: this.game.view(id) }); });
+    this.peers.forEach((p, id) => { if (p.online && this.game.byId(id)) this.sendTo(id, { t: 'view', v: this.game.view(id) }); });
     this.h.onView(this.game.view(this.myId));
   }
-  close() { this.sendAll({ t: 'closed' }); setTimeout(() => { try { this.peer.destroy(); } catch (e) {} }, 300); clearInterval(this.hb); }
+  nudge() { if (this.bus) this.bus.nudge(); }
+  // состояние комнаты хранится во вкладке: если телефон перезагрузит страницу, игра продолжится с того же места
+  save(now) {
+    if (!this.game || this.closed) return;
+    clearTimeout(this.saveT);
+    const doSave = () => {
+      try {
+        sessionStorage.setItem('ymMafiaHost', JSON.stringify({ code: this.code, jwk: this.jwk, pub: this.pub, roomKey: this.roomKeyB64, myId: this.myId,
+          peers: [...this.peers.entries()].map(([id, p]) => [id, p.pubKey]), game: this.game.serialize(), t: Date.now() }));
+      } catch (e) {}
+    };
+    if (now) doSave(); else this.saveT = setTimeout(doSave, 400);
+  }
+  close() { this.closed = true; clearTimeout(this.saveT); try { sessionStorage.removeItem('ymMafiaHost'); } catch (e) {} this.broadcast({ t: 'closed' }); clearInterval(this.hb); clearInterval(this.resync); setTimeout(() => this.bus && this.bus.close(), 600); }
 }
 
+/* ===== Игрок: подключается к комнате ===== */
 class ClientNet {
-  constructor(myId, name, code, h) { this.myId = myId; this.name = name; this.code = code; this.h = h; this.welcomed = false; this.stopped = false; this.fails = 0; this.lastSeen = Date.now(); }
-  start() {
-    const peer = this.peer = new Peer(peerOptions());
-    peer.on('open', () => { this.h.onPeer(peer); this.connect(); });
-    peer.on('disconnected', () => { setTimeout(() => { try { if (!peer.destroyed && !this.stopped) peer.reconnect(); } catch (e) {} }, 1500); });
-    peer.on('error', e => {
-      if (e.type === 'peer-unavailable') {
-        if (!this.welcomed) { this.stop(); this.h.onError('Комната ' + this.code + ' не найдена. Проверьте код или попросите создателя комнаты открыть игру.'); }
-        else this.retry();
-      } else if (!this.welcomed && ['network', 'server-error', 'socket-error', 'browser-incompatible'].includes(e.type)) {
-        this.stop(); this.h.onError(e.type === 'browser-incompatible' ? 'Этот браузер не поддерживает игру. Откройте ссылку в Chrome или Safari.' : 'Нет связи с сервером игры. Проверьте интернет.');
-      }
-    });
-    this.wd = setInterval(() => {
-      if (this.welcomed && !this.stopped && Date.now() - this.lastSeen > 14000) { this.lastSeen = Date.now(); try { this.conn && this.conn.close(); } catch (e) {} this.retry(); }
-    }, 3000);
+  constructor(myId, name, code, h) { this.myId = myId; this.name = name; this.code = code; this.h = h; this.welcomed = false; this.stopped = false; this.chain = Promise.resolve(); this.inChain = Promise.resolve(); this.lastHost = Date.now(); this.ready = false; }
+  async start() {
+    if (!Crypt.ok) return this.h.onError(NO_CRYPTO);
+    this.P = ROOM_PREFIX + this.code + '/';
+    try { this.kp = await Crypt.pair(); this.pub = await Crypt.pubB64(this.kp); } catch (e) { return this.h.onError(NO_CRYPTO); }
+    this.bus = new Bus();
+    this.bus.onMsg = (t, p) => this.onRaw(t, p);
+    this.bus.onState = ok => { this.netOk = ok; this.status(); if (ok && !this.stopped) { if (this.key) this.send({ t: 'sync' }); else this.hello(); } };
+    [this.P + 'c/' + this.myId, this.P + 'a', this.P + 'v/' + this.myId].forEach(t => this.bus.sub(t));
+    const ok = await this.bus.race(BROKERS, brokerOf(this.code));
+    if (!ok) { this.stop(); return this.h.onError('Нет связи с игровыми серверами. Проверьте интернет и попробуйте ещё раз.'); }
+    this.netOk = true; this.t0 = Date.now();
+    this.hello();
+    this.wd = setInterval(() => this.watch(), 2000);
   }
-  connect() {
+  hello() { if (this.stopped) return; this.bus.pub(this.P + 'h', JSON.stringify({ k: 'hello', id: this.myId, b: this.bus.url, name: this.name, look: this.look, pub: this.pub })); this.lastHello = Date.now(); }
+  watch() {
     if (this.stopped) return;
-    const c = this.conn = this.peer.connect(ROOM_PREFIX + this.code, { reliable: true, serialization: 'json' });
-    const to = setTimeout(() => { if (!c.open && this.conn === c) { try { c.close(); } catch (e) {} this.retry(); } }, 9000);
-    c.on('open', () => { clearTimeout(to); this.fails = 0; c.send({ t: 'hello', id: this.myId, name: this.name, look: this.look }); });
-    c.on('data', m => this.onMsg(m));
-    c.on('close', () => { if (this.conn === c) this.retry(); });
-    c.on('error', () => { if (this.conn === c) this.retry(); });
+    const now = Date.now();
+    if (!this.welcomed) {
+      if (now - this.lastHello > 2500) this.hello();
+      if (now - this.t0 > 25000) { this.stop(); this.h.onError(`Комната ${this.code} не найдена. Проверьте код или попросите создателя комнаты открыть игру заново.`); }
+      return;
+    }
+    if (now - (this.lastPing || 0) > 5000) { this.lastPing = now; this.send({ t: 'ping' }); }
+    if (!this.bus.ok && now - (this.lostAt || now) > 15000 && !this.racing) this.rerace();
+    this.status();
+    if (now - this.lastHost > 240000) { this.stop(); this.h.onError('Создатель комнаты пропал из сети. Попросите его открыть игру заново.'); }
   }
-  retry() {
-    if (this.stopped || this.retrying) return;
-    this.retrying = true;
-    if (this.welcomed) this.h.onStatus('reconnecting');
-    if (++this.fails > 40) { this.stop(); this.h.onError('Связь с комнатой потеряна.'); return; }
-    setTimeout(() => {
-      this.retrying = false;
-      if (this.peer.disconnected && !this.peer.destroyed) { try { this.peer.reconnect(); } catch (e) {} }
-      this.connect();
-    }, 2000);
+  async rerace() {
+    this.racing = true; const old = this.bus;
+    const nb = new Bus(); nb.onMsg = old.onMsg; nb.onState = old.onState; old.subs.forEach(s => nb.sub(s));
+    const ok = await nb.race(BROKERS, brokerOf(this.code));
+    if (ok && !this.stopped) { old.close(); this.bus = nb; if (this.key) this.send({ t: 'sync' }); else this.hello(); } else nb.close();
+    this.racing = false;
+  }
+  status() {
+    const now = Date.now();
+    if (!this.bus.ok) { if (!this.lostAt) this.lostAt = now; } else this.lostAt = 0;
+    if (!this.welcomed) return;
+    this.h.onStatus(!this.bus.ok ? 'reconnecting' : (now - this.lastHost > 15000 ? 'hostlost' : 'ok'));
+  }
+  onRaw(topic, payload) {
+    let m; try { m = JSON.parse(td.decode(payload)); } catch (e) { return; }
+    if (!m) return;
+    if (topic === this.P + 'c/' + this.myId) {
+      if (m.k === 'reject') { this.stop(); return this.h.onError(m.reason); }
+      if (m.k === 'rehello') { this.key = null; this.hello(); return; }
+      if (m.k === 'w') {
+        this.inChain = this.inChain.then(async () => {
+          const key = await Crypt.derive(this.kp, m.pub);
+          const w = await Crypt.dec(key, m.d);
+          this.key = key; this.roomKey = await Crypt.importKey(w.roomKey);
+          this.lastHost = Date.now();
+          if (!this.welcomed) { this.welcomed = true; this.ready = true; this.h.onWelcome(w, this); }
+          this.status();
+        }).catch(() => {});
+        return;
+      }
+      if (m.k === 'm') this.inChain = this.inChain.then(async () => { if (!this.key) return; const msg = await Crypt.dec(this.key, m.d); this.lastHost = Date.now(); this.onMsg(msg); }).catch(() => {});
+    } else if (topic === this.P + 'a') {
+      this.inChain = this.inChain.then(async () => { if (!this.roomKey) return; const msg = await Crypt.dec(this.roomKey, m.d); this.lastHost = Date.now(); this.onMsg(msg); }).catch(() => {});
+    } else if (topic === this.P + 'v/' + this.myId) {
+      if (this.roomKey) Crypt.dec(this.roomKey, m.d).then(v => this.h.onVoice(v)).catch(() => {});
+    }
   }
   onMsg(m) {
     if (!m) return;
-    this.lastSeen = Date.now();
     switch (m.t) {
-      case 'welcome': this.welcomed = true; this.h.onStatus('ok'); this.h.onWelcome(m); break;
       case 'view': this.h.onView(m.v); break;
       case 'say': this.h.onSay(m.text); break;
       case 'sfx': this.h.onSfx(m.name); break;
       case 'private': this.h.onPrivate(m); break;
-      case 'ping': this.send({ t: 'pong' }); break;
-      case 'reject': this.stop(); this.h.onError(m.reason); break;
       case 'kicked': this.stop(); this.h.onError('Создатель комнаты убрал вас из лобби.'); break;
       case 'closed': this.stop(); this.h.onError('Создатель комнаты закрыл игру.'); break;
     }
   }
-  send(m) { if (this.conn && this.conn.open) this.conn.send(m); }
+  send(msg) {
+    if (!this.key || this.stopped) return;
+    const key = this.key;
+    this.chain = this.chain.then(async () => this.bus.pub(this.P + 'h', JSON.stringify({ k: 'm', id: this.myId, b: this.bus.url, d: await Crypt.enc(key, msg) }))).catch(() => {});
+  }
+  sendVoice(toId, msg) {
+    if (!this.roomKey) return;
+    this.chain = this.chain.then(async () => this.bus.pub(this.P + 'v/' + toId, JSON.stringify({ d: await Crypt.enc(this.roomKey, msg) }))).catch(() => {});
+  }
+  nudge() { if (this.bus) this.bus.nudge(); if (this.key) this.send({ t: 'sync' }); }
   stop() { this.stopped = true; clearInterval(this.wd); }
-  close() { this.send({ t: 'leave' }); this.stop(); setTimeout(() => { try { this.peer.destroy(); } catch (e) {} }, 300); }
+  close() { this.send({ t: 'leave' }); this.stop(); setTimeout(() => this.bus && this.bus.close(), 500); }
 }
 
-/* ===== Голосовой чат: сетка звонков между всеми игроками ===== */
+/* ===== Голосовой чат: WebRTC между всеми игроками, сигнализация через зашифрованный канал ===== */
 class Voice {
   constructor() {
-    this.calls = new Map(); this.mic = null; this.micOn = true; this.deaf = false; this.view = null; this.myId = null;
-    this.duck = false; this.micLevel = 0; this.levels = new Map();
+    this.calls = new Map(); this.retryAt = new Map(); this.fails = new Map();
+    this.mic = null; this.micOn = true; this.deaf = false; this.view = null; this.myId = null; this.net = null;
+    this.duck = false; this.ice = [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun.cloudflare.com:3478' }];
     setInterval(() => { const d = Narrator.speaking || Sound.ducking(); if (d !== this.duck) { this.duck = d; this.gates(); } }, 150);
-    setInterval(() => this.sync(), 5000);
+    setInterval(() => { this.watchdog(); this.sync(); }, 3000);
     document.addEventListener('pointerdown', () => this.calls.forEach(e => { if (e.el && e.el.paused) e.el.play().catch(() => {}); }), true);
   }
-  attach(peer, myId) {
-    this.peer = peer; this.myId = myId;
-    peer.on('call', c => this.incoming(c));
+  attach(net, myId) { this.net = net; this.myId = myId; this.loadIce(); this.sync(); }
+  async loadIce() {
+    if (QS.get('ice') === 'none') { this.ice = []; return; }
+    let list = this.ice.slice();
+    if (CONFIG.turn) list = list.concat(CONFIG.turn);
+    if (CONFIG.turnApi) {
+      try { const r = await fetch(CONFIG.turnApi); const j = await r.json(); if (Array.isArray(j)) list = list.concat(j); else if (j && Array.isArray(j.iceServers)) list = list.concat(j.iceServers); } catch (e) { console.warn('TURN', e); }
+    }
+    this.ice = list;
   }
+  get hasTurn() { return this.ice.some(s => [].concat(s.urls || s.url || []).some(u => /^turns?:/.test(u))); }
   async enableMic() {
-    if (this.mic) return true;
-    try {
-      const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-      this.mic = s.getAudioTracks()[0];
-      const ctx = Sound.init();
-      if (ctx) { const src = ctx.createMediaStreamSource(new MediaStream([this.mic])); this.micAn = ctx.createAnalyser(); this.micAn.fftSize = 512; src.connect(this.micAn); }
-      this.calls.forEach(e => this.swapOut(e));
-      this.gates();
-      return true;
-    } catch (e) { console.warn('микрофон', e); return false; }
-  }
-  silentTrack() {
+    if (this.mic && this.mic.readyState === 'live') return true;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return false;
+    let s = null;
+    try { s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
+    catch (e) { if (e && e.name === 'NotAllowedError') { this.denied = true; return false; } try { s = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e2) { if (e2 && e2.name === 'NotAllowedError') this.denied = true; return false; } }
+    this.denied = false;
+    const tr = s.getAudioTracks()[0]; this.mic = tr;
+    tr.onended = () => { if (this.mic === tr) { this.mic = null; setTimeout(() => { if (!document.hidden) this.enableMic(); }, 1000); } };
     const ctx = Sound.init();
-    if (!ctx) return null;
-    const d = ctx.createMediaStreamDestination();
-    return d.stream.getAudioTracks()[0];
+    if (ctx) { try { const src = ctx.createMediaStreamSource(new MediaStream([tr])); this.micAn = ctx.createAnalyser(); this.micAn.fftSize = 512; src.connect(this.micAn); } catch (e) {} }
+    this.calls.forEach(e => this.swapOut(e));
+    this.gates();
+    return true;
   }
+  onVisible() {
+    if (Sound.ctx && Sound.ctx.state !== 'running') Sound.ctx.resume().catch(() => {});
+    if (this.mic && this.mic.readyState === 'ended') { this.mic = null; this.enableMic(); }
+    this.calls.forEach(e => { if (e.el && e.el.paused) e.el.play().catch(() => {}); });
+  }
+  silentTrack() { const ctx = Sound.init(); if (!ctx) return null; return ctx.createMediaStreamDestination().stream.getAudioTracks()[0]; }
   outTrack() { const t = this.mic ? this.mic.clone() : this.silentTrack(); if (t) t.enabled = false; return t; }
   swapOut(e) {
-    const pc = e.call.peerConnection; if (!pc || !this.mic) return;
-    const snd = pc.getSenders().find(s => s.track && s.track.kind === 'audio') || pc.getSenders()[0];
+    if (!this.mic) return;
+    const snd = e.pc.getSenders().find(s => s.track && s.track.kind === 'audio') || e.pc.getSenders()[0];
     if (!snd) return;
     const t = this.mic.clone(); t.enabled = false;
     snd.replaceTrack(t).then(() => { try { e.out && e.out.stop(); } catch (x) {} e.out = t; this.gates(); }).catch(() => {});
   }
-  player(peerId) { return this.view ? this.view.players.find(p => p.peerId === peerId) : null; }
+  player(id) { return this.view ? this.view.players.find(p => p.id === id) : null; }
   sync(view) {
     if (view) this.view = view;
-    if (!this.peer || !this.view || this.peer.destroyed) return;
-    const want = new Map();
-    this.view.players.forEach(p => { if (p.id !== this.myId && p.connected && p.peerId) want.set(p.peerId, p); });
-    this.calls.forEach((e, pid) => { if (!want.has(pid)) this.drop(pid); });
-    const mine = this.peer.id;
-    want.forEach((p, pid) => {
-      if (this.calls.has(pid) || !mine || mine >= pid) return;
-      const out = this.outTrack(); if (!out) return;
-      try { const c = this.peer.call(pid, new MediaStream([out])); if (c) this.setup(c, out); } catch (err) {}
-    });
+    if (!this.net || !this.net.ready || !this.view || typeof RTCPeerConnection === 'undefined') return;
+    const want = new Set(this.view.players.filter(p => p.id !== this.myId && p.connected).map(p => p.id));
+    this.calls.forEach((e, id) => { if (!want.has(id)) this.drop(id); });
+    const now = Date.now();
+    want.forEach(id => { if (this.myId < id && !this.calls.has(id) && now >= (this.retryAt.get(id) || 0)) this.call(id); });
     this.gates();
   }
-  incoming(c) {
-    if (this.calls.has(c.peer)) this.drop(c.peer);
+  newPc(id, sid) {
+    const pc = new RTCPeerConnection({ iceServers: this.ice });
     const out = this.outTrack();
-    c.answer(out ? new MediaStream([out]) : undefined);
-    this.setup(c, out);
+    if (out) pc.addTrack(out, new MediaStream([out])); else pc.addTransceiver('audio', { direction: 'recvonly' });
+    const e = { id, sid, pc, out, el: null, an: null, born: Date.now(), up: false, discAt: 0 };
+    pc.ontrack = ev => this.gotStream(e, ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track]));
+    const st = () => {
+      const s = pc.connectionState || pc.iceConnectionState;
+      if (s === 'connected' || s === 'completed') { e.up = true; e.discAt = 0; this.fails.set(id, 0); }
+      else if (s === 'failed') { if (this.calls.get(id) === e) this.fail(id); }
+      else if (s === 'disconnected') { if (!e.discAt) e.discAt = Date.now(); }
+    };
+    pc.addEventListener('connectionstatechange', st); pc.addEventListener('iceconnectionstatechange', st);
+    this.calls.set(id, e); this.gates();
+    return e;
   }
-  setup(c, out) {
-    const e = { call: c, out, el: null, an: null, pid: c.peer, born: Date.now() };
-    this.calls.set(c.peer, e);
-    this.gates();
-    c.on('stream', rs => {
-      if (e.el) return;
-      const el = document.createElement('audio'); el.autoplay = true; el.setAttribute('playsinline', ''); el.srcObject = rs;
-      el.style.display = 'none'; document.body.appendChild(el); e.el = el;
-      el.play().catch(() => {});
-      const ctx = Sound.ctx;
-      if (ctx) { try { const src = ctx.createMediaStreamSource(rs); e.an = ctx.createAnalyser(); e.an.fftSize = 512; src.connect(e.an); } catch (x) {} }
-      this.gates();
+  gathered(pc) {
+    return new Promise(res => {
+      if (pc.iceGatheringState === 'complete') return res();
+      const t = setTimeout(res, 3500);
+      pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); res(); } });
     });
-    const gone = () => { if (this.calls.get(c.peer) === e) this.drop(c.peer); };
-    c.on('close', gone); c.on('error', gone);
-    setTimeout(() => {
-      const pc = c.peerConnection;
-      if (pc) pc.addEventListener('iceconnectionstatechange', () => { if (['failed', 'closed'].includes(pc.iceConnectionState)) gone(); });
-    }, 0);
   }
-  drop(pid) {
-    const e = this.calls.get(pid); if (!e) return;
-    this.calls.delete(pid);
-    try { e.call.close(); } catch (x) {}
+  async call(id) {
+    const sid = rnd(10), e = this.newPc(id, sid); e.role = 'caller';
+    try {
+      await e.pc.setLocalDescription(await e.pc.createOffer());
+      await this.gathered(e.pc);
+      if (this.calls.get(id) !== e) return;
+      this.net.sendVoice(id, { t: 'offer', from: this.myId, sid, sdp: e.pc.localDescription.sdp });
+    } catch (err) { if (this.calls.get(id) === e) this.fail(id); }
+  }
+  async onSignal(m) {
+    if (!m || !m.from || m.from === this.myId || typeof RTCPeerConnection === 'undefined') return;
+    const id = m.from;
+    if (m.t === 'offer') {
+      if (this.calls.has(id)) this.drop(id);
+      const e = this.newPc(id, m.sid); e.role = 'callee';
+      try {
+        await e.pc.setRemoteDescription({ type: 'offer', sdp: m.sdp });
+        await e.pc.setLocalDescription(await e.pc.createAnswer());
+        await this.gathered(e.pc);
+        if (this.calls.get(id) !== e) return;
+        this.net.sendVoice(id, { t: 'answer', from: this.myId, sid: m.sid, sdp: e.pc.localDescription.sdp });
+      } catch (err) { if (this.calls.get(id) === e) this.drop(id); }
+    } else if (m.t === 'answer') {
+      const e = this.calls.get(id); if (!e || e.sid !== m.sid || e.answered) return;
+      e.answered = true;
+      try { await e.pc.setRemoteDescription({ type: 'answer', sdp: m.sdp }); } catch (err) { this.fail(id); }
+    }
+  }
+  watchdog() {
+    const now = Date.now();
+    this.calls.forEach((e, id) => {
+      if (e.role === 'caller' && !e.up && now - e.born > 25000) this.fail(id);
+      else if (e.discAt && now - e.discAt > 9000) this.fail(id);
+    });
+  }
+  fail(id) {
+    this.drop(id);
+    const n = (this.fails.get(id) || 0) + 1; this.fails.set(id, n);
+    this.retryAt.set(id, Date.now() + Math.min(30000, 2500 * n));
+  }
+  gotStream(e, rs) {
+    if (e.el) { e.el.srcObject = rs; return; }
+    const el = document.createElement('audio'); el.autoplay = true; el.setAttribute('playsinline', ''); el.srcObject = rs;
+    el.style.display = 'none'; document.body.appendChild(el); e.el = el;
+    el.play().catch(() => {});
+    const ctx = Sound.ctx;
+    if (ctx) { try { const src = ctx.createMediaStreamSource(rs); e.an = ctx.createAnalyser(); e.an.fftSize = 512; src.connect(e.an); } catch (x) {} }
+    this.gates();
+  }
+  drop(id) {
+    const e = this.calls.get(id); if (!e) return;
+    this.calls.delete(id);
+    try { e.pc.close(); } catch (x) {}
     try { e.out && e.out.stop(); } catch (x) {}
     if (e.el) { e.el.srcObject = null; e.el.remove(); }
   }
@@ -1388,25 +1719,28 @@ class Voice {
   gates() {
     const v = this.view; if (!v) return;
     const me = v.players.find(p => p.id === this.myId);
-    this.calls.forEach(e => {
-      const p = this.player(e.pid);
+    this.calls.forEach((e, id) => {
+      const p = this.player(id);
       if (e.out) e.out.enabled = !!(p && this.mic && this.micOn && !this.duck && this.canTalk(me, p));
       if (e.el) e.el.muted = this.deaf || !(p && this.canTalk(p, me));
     });
   }
-  canSpeakNow() { const v = this.view; if (!v) return false; const me = v.players.find(p => p.id === this.myId); if (!me) return false;
+  canSpeakNow() {
+    const v = this.view; if (!v) return false; const me = v.players.find(p => p.id === this.myId); if (!me) return false;
     if (v.phase === 'night') return !!(v.me && v.me.team === 'mafia' && v.me.alive && v.me.mates.some(s => v.players[s] && v.players[s].alive));
-    return this.canTalk(me, me); }
+    return this.canTalk(me, me);
+  }
   rms(an) { if (!an) return 0; const a = new Uint8Array(an.fftSize); an.getByteTimeDomainData(a); let s = 0; for (let i = 0; i < a.length; i++) { const x = (a[i] - 128) / 128; s += x * x; } return Math.sqrt(s / a.length); }
   levelOfSeat(seat) {
     const v = this.view; if (!v) return 0;
     const p = v.players[seat]; if (!p) return 0;
     if (p.id === this.myId) return this.mic && this.micOn && this.canSpeakNow() ? this.rms(this.micAn) : 0;
-    const e = this.calls.get(p.peerId);
+    const e = this.calls.get(p.id);
     if (!e || !e.el || e.el.muted) return 0;
     return this.rms(e.an);
   }
-  connectedCount() { let n = 0; this.calls.forEach(e => { if (e.el) n++; }); return n; }
+  connectedCount() { let n = 0; this.calls.forEach(e => { if (e.el && e.up) n++; }); return n; }
+  linkOf(id) { const e = this.calls.get(id); return e ? (e.up ? 'ok' : 'wait') : ((this.fails.get(id) || 0) > 1 ? 'fail' : 'wait'); }
 }
 
 /* ===== 3D-стол (Three.js r128) ===== */
@@ -1421,10 +1755,12 @@ const Scene3D = (() => {
   /* ---- текстуры на canvas ---- */
   function cv(w, h, draw) { const c = document.createElement('canvas'); c.width = w; c.height = h; draw(c.getContext('2d'), w, h); const t = new T.CanvasTexture(c); t.anisotropy = 4; return t; }
   function speckle(g, w, h, n, a) { for (let i = 0; i < n; i++) { g.fillStyle = `rgba(${Math.random() < .5 ? '255,255,255' : '0,0,0'},${Math.random() * a})`; g.fillRect(Math.random() * w, Math.random() * h, 1.5, 1.5); } }
-  const feltTex = () => cv(1024, 1024, (g, w) => {
+  const MOBILE = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  const TEX = MOBILE ? 512 : 1024;
+  const feltTex = () => cv(TEX, TEX, (g, w) => {
     const r = w / 2, gr = g.createRadialGradient(r, r, 40, r, r, r);
     gr.addColorStop(0, '#7a1626'); gr.addColorStop(0.75, '#4f0d18'); gr.addColorStop(1, '#26050b');
-    g.fillStyle = gr; g.fillRect(0, 0, w, w); speckle(g, w, w, 26000, 0.07);
+    g.fillStyle = gr; g.fillRect(0, 0, w, w); speckle(g, w, w, TEX * 25, 0.07);
     g.strokeStyle = 'rgba(227,176,75,.75)'; g.lineWidth = 6; g.beginPath(); g.arc(r, r, r * 0.86, 0, 7); g.stroke();
     g.lineWidth = 2; g.beginPath(); g.arc(r, r, r * 0.82, 0, 7); g.stroke();
     g.beginPath(); g.arc(r, r, r * 0.25, 0, 7); g.stroke();
@@ -1451,11 +1787,12 @@ const Scene3D = (() => {
     g.fillStyle = 'rgba(0,0,0,.18)'; g.fillRect(0, h * 0.78, w, h * 0.22);
     g.fillStyle = '#2a1d14'; g.fillRect(w / 2 - 7, 0, 14, h); g.fillRect(0, h * 0.45, w, 14); g.lineWidth = 22; g.strokeStyle = '#2a1d14'; g.strokeRect(0, 0, w, h);
   });
-  const cardBack = () => cv(128, 180, (g, w, h) => {
+  let cardBackT = null; const faceCache = {};
+  const cardBack = () => cardBackT || (cardBackT = cv(128, 180, (g, w, h) => {
     g.fillStyle = '#5a0b16'; g.fillRect(0, 0, w, h); g.strokeStyle = '#e3b04b'; g.lineWidth = 6; g.strokeRect(6, 6, w - 12, h - 12);
     g.strokeStyle = 'rgba(227,176,75,.45)'; g.lineWidth = 1.5;
     for (let i = -h; i < w + h; i += 14) { g.beginPath(); g.moveTo(i, 14); g.lineTo(i + h, h - 14); g.stroke(); g.beginPath(); g.moveTo(i + h, 14); g.lineTo(i, h - 14); g.stroke(); }
-  });
+  }));
   const cardFace = (name, color) => cv(256, 360, (g, w, h) => {
     g.fillStyle = '#f4ead8'; g.fillRect(0, 0, w, h); g.fillStyle = color; g.fillRect(0, 0, w, 80); g.fillRect(0, h - 26, w, 26);
     g.fillStyle = '#1b1210'; g.font = '700 34px Manrope, Arial, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
@@ -1505,14 +1842,14 @@ const Scene3D = (() => {
     for (let y = 0; y < h; y += 32) for (let x = -64 + ((y / 32) % 2) * 32; x < w; x += 64) { g.fillStyle = `hsl(${10 + Math.random() * 10},${30 + Math.random() * 15}%,${22 + Math.random() * 10}%)`; g.fillRect(x + 3, y + 3, 58, 26); }
     speckle(g, w, h, 4000, 0.1);
   }); t.wrapS = t.wrapT = T.RepeatWrapping; return t; };
-  const rugTex = () => cv(1024, 1024, (g, w) => {
+  const rugTex = () => cv(TEX, TEX, (g, w) => {
     const r = w / 2; g.fillStyle = '#2c0a10'; g.beginPath(); g.arc(r, r, r, 0, 7); g.fill();
     const ring = (rad, col, lw) => { g.strokeStyle = col; g.lineWidth = lw; g.beginPath(); g.arc(r, r, rad, 0, 7); g.stroke(); };
     ring(r - 14, '#8a6c32', 10); ring(r - 46, '#141c30', 40); ring(r - 74, '#8a6c32', 6);
     for (let i = 0; i < 64; i++) { const a = i / 64 * Math.PI * 2; g.save(); g.translate(r + Math.cos(a) * (r - 46), r + Math.sin(a) * (r - 46)); g.rotate(a); g.fillStyle = i % 2 ? '#8a6c32' : '#5a1420'; g.beginPath(); g.moveTo(-10, 0); g.lineTo(0, -14); g.lineTo(10, 0); g.lineTo(0, 14); g.fill(); g.restore(); }
     ring(r * 0.62, '#141c30', 18); ring(r * 0.62 - 16, '#8a6c32', 4);
     for (let i = 0; i < 16; i++) { const a = i / 16 * Math.PI * 2; g.save(); g.translate(r, r); g.rotate(a); g.fillStyle = 'rgba(138,108,50,.28)'; g.beginPath(); g.ellipse(0, -r * 0.45, 26, 70, 0, 0, 7); g.fill(); g.restore(); }
-    speckle(g, w, w, 30000, 0.08);
+    speckle(g, w, w, TEX * 28, 0.08);
   });
   const paintTex = kind => cv(256, 192, (g, w, h) => {
     if (kind === 0) { const gr = g.createLinearGradient(0, 0, 0, h); gr.addColorStop(0, '#2a3a5a'); gr.addColorStop(1, '#0d1220'); g.fillStyle = gr; g.fillRect(0, 0, w, h);
@@ -2015,7 +2352,8 @@ const Scene3D = (() => {
     }
     const job = ++thJob; let i = 0;
     const step = () => {
-      if (job !== thJob || i >= SKINS.length) return;
+      if (job !== thJob) return;
+      if (i >= SKINS.length) { try { th.r.dispose(); th.r.forceContextLoss(); } catch (e) {} th = null; return; }
       const sk = SKINS[i++];
       const fig = buildFigure({ skin: sk.key, tone }, accent);
       fig.arms.forEach(a => { a.rotation.x = -0.25; });
@@ -2097,7 +2435,7 @@ const Scene3D = (() => {
     try {
       canvas = el;
       renderer = new T.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, LOW ? 1.25 : 1.75));
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, LOW ? 1.25 : (MOBILE ? 1.5 : 1.75)));
       scene = new T.Scene(); scene.background = new T.Color(0x0d0907); scene.fog = new T.Fog(0x0d0907, 12, 32);
       camera = new T.PerspectiveCamera(60, 1, 0.05, 60); camera.rotation.order = 'YXZ';
       buildLights(); rebuild([]);
@@ -2191,7 +2529,7 @@ const Scene3D = (() => {
       const n = tally[i] || 0;
       if (n !== c.badgeN) { c.badgeN = n; c.badge.visible = n > 0; if (n) { if (c.badge.material.map) c.badge.material.map.dispose(); c.badge.material.map = badgeTex(n); c.badge.material.needsUpdate = true; } }
       const ck = p.role && (!p.alive || v.phase === 'over') ? p.role : '';
-      if (ck !== c.cardKey) { c.cardKey = ck; c.card.material.map = ck ? cardFace(MafiaEngine.ROLES[ck].name, MafiaEngine.ROLES[ck].color) : cardBack(); c.card.material.needsUpdate = true; }
+      if (ck !== c.cardKey) { c.cardKey = ck; c.card.material.map = ck ? (faceCache[ck] || (faceCache[ck] = cardFace(MafiaEngine.ROLES[ck].name, MafiaEngine.ROLES[ck].color))) : cardBack(); c.card.material.needsUpdate = true; }
       const self = mode === 'fp' && i === mySeat;
       c.head.visible = !self; c.own.forEach(m => { m.visible = !self; }); c.talk.visible = !self; c.label.visible = !self;
     });
@@ -2299,7 +2637,7 @@ function makeId() {
   if (!id) { id = 'u' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4); try { sessionStorage.setItem('ymMafiaId', id); } catch (e) {} }
   return id;
 }
-const KEEP = ['dev', 'ps', 'ice', 'speed'];
+const KEEP = ['dev', 'mq', 'ice', 'speed', 'norender'];
 const keepQS = extra => { const q = new URLSearchParams(); KEEP.forEach(k => { if (QS.has(k)) q.set(k, QS.get(k)); }); Object.entries(extra || {}).forEach(([k, v]) => q.set(k, v)); const s = q.toString(); return s ? '?' + s : ''; };
 const ICON = {
   mic: '<svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>',
@@ -2318,14 +2656,19 @@ window.__mafia = A;
 
 /* ---------- обработчики сети ---------- */
 const H = {
-  onOpen(code, peer) { A.code = code; A.voice.attach(peer, A.id); },
-  onPeer(peer) { A.voice.attach(peer, A.id); },
-  onWelcome(m) { A.code = m.code; try { history.replaceState(null, '', keepQS({ room: m.code })); } catch (e) {} },
+  onOpen(code, net) { A.code = code; A.voice.attach(net, A.id); try { history.replaceState(null, '', keepQS({ room: code })); } catch (e) {} },
+  onWelcome(m, net) { A.code = m.code; A.voice.attach(net, A.id); try { history.replaceState(null, '', keepQS({ room: m.code })); sessionStorage.setItem('ymMafiaRoom', m.code); } catch (e) {} },
+  onVoice(m) { A.voice.onSignal(m); },
   onView(v) { A.v = v; render(); },
   onSay(text) { say(text); },
   onSfx(n) { if (!A.muted) Sound.play(n); },
   onPrivate(p) { toast(p.text, p.kind, true, 5500); if (!A.muted) Sound.play('ping'); if (A.v && A.v.phase !== 'lobby') setTimeout(render, 50); },
-  onStatus(s) { $('#conn').classList.toggle('hidden', s !== 'reconnecting'); },
+  onStatus(s) {
+    const c = $('#conn');
+    if (s === 'ok') { c.classList.add('hidden'); return; }
+    c.textContent = s === 'hostlost' ? 'Создатель комнаты не на связи — ждём его возвращения…' : 'Связь потеряна — переподключаемся…';
+    c.classList.remove('hidden');
+  },
   onError(msg) { fail(msg); },
 };
 const send = m => { if (A.net) A.net.send(m); };
@@ -2336,18 +2679,52 @@ function showStart() {
   $('#nameIn').value = store.get('ymMafiaName', '');
   const room = (QS.get('room') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
   if (room) { $('#codeIn').value = room; $('#bJoin').classList.add('primary'); $('#bCreate').classList.remove('primary'); }
+  const warn = envWarning();
+  if (warn) { $('#envWarn').innerHTML = warn; $('#envWarn').classList.remove('hidden'); }
+}
+// встроенные браузеры приложений (Instagram, Facebook, WebView) часто не дают микрофон
+function envWarning() {
+  const ua = navigator.userAgent || '';
+  const inApp = /Instagram|FBAN|FBAV|FB_IAB|Line\/|MicroMessenger|Snapchat|; wv\)|Telegram/i.test(ua);
+  const noMic = !(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  const noCrypto = !(window.crypto && crypto.subtle);
+  if (inApp || noMic || noCrypto) {
+    return `<b>Откройте игру в Chrome или Safari.</b> Похоже, ссылка открыта внутри приложения — здесь может не работать микрофон или связь. Нажмите «⋮» или «…» вверху и выберите «Открыть в браузере».<button class="btn" id="bCopyHere" style="margin-top:8px;width:100%">Скопировать ссылку</button>`;
+  }
+  return '';
 }
 function getName() {
   const n = $('#nameIn').value.replace(/\s+/g, ' ').trim();
   if (!n) { toast('Введите имя — так вас увидят за столом'); $('#nameIn').focus(); return null; }
   store.set('ymMafiaName', n); return n;
 }
-function enterGame() {
-  Sound.init(); Narrator.unlock();
+function enterGame(resume) {
+  if (!resume) { Sound.init(); Narrator.unlock(); }
   $('#start').classList.add('hidden');
   $('#loading').textContent = 'Подключаемся…'; $('#loading').classList.remove('hidden');
-  A.voice.enableMic().then(ok => { updateMic(); if (!ok) toast('Нет доступа к микрофону — вас не будет слышно. Разрешите микрофон кнопкой вверху.', 'bad', false, 6000); });
+  A.voice.enableMic().then(ok => { updateMic(); if (!ok && !resume) micHelp(); });
   wakeLock();
+}
+// вернуться в ту же партию после перезагрузки страницы (телефон сам перезагружает свёрнутые вкладки)
+function autoResume() {
+  const room = (QS.get('room') || '').toUpperCase();
+  if (!room) return false;
+  let saved = null; try { saved = JSON.parse(sessionStorage.getItem('ymMafiaHost') || 'null'); } catch (e) {}
+  const name = store.get('ymMafiaName', '');
+  if (saved && saved.code === room && saved.myId === A.id && Date.now() - saved.t < 3 * 3600 * 1000) {
+    enterGame(true); A.host = true;
+    A.net = new HostNet(A.id, name, H); A.net.look = A.look; A.net.start(saved);
+    toast('Возвращаемся в игру…', 'good');
+    return true;
+  }
+  let joined = null; try { joined = sessionStorage.getItem('ymMafiaRoom'); } catch (e) {}
+  if (joined === room && name) {
+    enterGame(true); A.host = false;
+    A.net = new ClientNet(A.id, name, room, H); A.net.look = A.look; A.net.start();
+    toast('Возвращаемся в игру…', 'good');
+    return true;
+  }
+  return false;
 }
 function create() {
   const name = getName(); if (!name) return;
@@ -2372,7 +2749,8 @@ async function wakeLock() { try { if ('wakeLock' in navigator) wl = await naviga
 function render() {
   const v = A.v; if (!v) return;
   $('#loading').classList.add('hidden'); $('#start').classList.add('hidden');
-  Scene3D.update(v); A.voice.sync(v);
+  try { Scene3D.update(v); } catch (e) { console.warn('scene', e); }
+  A.voice.sync(v);
   const key = [v.phase, v.sub, v.stepState, v.day].join('|');
   if (key !== A.key) { A.key = key; onPhaseChange(v); }
   (A.seen = A.seen || {})[v.phase] = 1;
@@ -2564,13 +2942,22 @@ function updateMic() {
   else if (A.v && !vc.canSpeakNow()) { cls = 'gated'; icon = ICON.micOff; title = 'Сейчас вас никто не слышит'; }
   ['#bMic', '#bMic2'].forEach(s => { const b = $(s); b.className = 'ibtn ' + cls + (s === '#bMic2' && b.classList.contains('hidden') ? ' hidden' : ''); if (b.innerHTML !== icon) b.innerHTML = icon; b.title = title; b.setAttribute('aria-label', title); });
   const sb = $('#bSnd'), si = A.muted ? ICON.sndOff : ICON.snd; if (sb.innerHTML !== si) sb.innerHTML = si;
-  const lm = $('#lbMic'); if (lm) lm.textContent = vc.mic ? (vc.micOn ? `Микрофон включён · голос: ${vc.connectedCount()} на связи` : 'Микрофон выключен') : 'Микрофон не подключён';
+  const others = A.v ? A.v.players.filter(p => p.id !== A.id && p.connected).length : 0;
+  const lm = $('#lbMic'); if (lm) lm.textContent = (vc.mic ? (vc.micOn ? 'Микрофон включён' : 'Микрофон выключен') : 'Микрофон не подключён') + (others ? ` · голос: ${vc.connectedCount()} из ${others}` : '');
   const lb = $('#bMicL'); if (lb) lb.textContent = vc.mic ? (vc.micOn ? 'Выключить' : 'Включить') : 'Разрешить';
 }
 function micClick() {
   const vc = A.voice;
-  if (!vc.mic) { vc.enableMic().then(ok => { updateMic(); toast(ok ? 'Микрофон включён' : 'Браузер не дал доступ к микрофону. Разрешите его в настройках сайта (значок замка в адресной строке).', ok ? 'good' : 'bad', false, 6000); }); return; }
+  if (!vc.mic) { vc.enableMic().then(ok => { updateMic(); if (ok) toast('Микрофон включён', 'good'); else micHelp(); }); return; }
   vc.micOn = !vc.micOn; vc.gates(); updateMic();
+}
+function micHelp() {
+  const vc = A.voice, ios = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+  const steps = !(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)
+    ? '<p>Этот браузер не поддерживает микрофон. Откройте ссылку в <b>Chrome</b> (Android) или <b>Safari</b> (iPhone), а не внутри Telegram или Instagram.</p>'
+    : (ios ? '<ol><li>Нажмите «аА» слева в адресной строке Safari.</li><li>«Настройки веб-сайта» → «Микрофон» → «Разрешить».</li><li>Обновите страницу.</li></ol><p class="muted">Также проверьте: Настройки iPhone → Safari → Микрофон.</p>'
+      : '<ol><li>Нажмите на значок замка или настроек слева от адреса.</li><li>«Разрешения» → «Микрофон» → «Разрешить».</li><li>Обновите страницу.</li></ol><p class="muted">Если микрофон занят другим приложением (звонок, Telegram), закройте его.</p>');
+  openModal('mic', `<h2>Нет доступа к микрофону</h2><p>Без микрофона вас не будет слышно, но играть и слушать других можно.</p>${steps}<div class="mrow"><button class="btn primary" id="mMicRetry">Попробовать снова</button><button class="btn" data-close>Понятно</button></div>`);
 }
 function tick() {
   const el = $('#timer');
@@ -2593,6 +2980,7 @@ function renderLobby(v) {
   if (!L.dataset.built) {
     L.dataset.built = '1';
     L.innerHTML = `
+      <div class="hostnote hidden" id="hostNote">Вы создатель комнаты: игра идёт на вашем телефоне. Не сворачивайте её и не блокируйте экран надолго — иначе у всех будет пауза.</div>
       <div class="lb-top"><div><div class="muted" style="font-size:13px">Код комнаты</div><div class="code" id="lbCode"></div></div>
         <div class="lb-share"><button class="btn" id="bCopy">Скопировать ссылку</button>${navigator.share ? '<button class="btn" id="bShare">Поделиться</button>' : ''}</div></div>
       <div class="sec"><h3>Ваш персонаж <span id="lbSkinName"></span></h3><div class="skins" id="lbSkins"></div><div class="tones" id="lbTones">${Scene3D.TONES.map((c, i) => `<button class="tone" data-tone="${i}" style="background:${c}" aria-label="Цвет кожи ${i + 1}"></button>`).join('')}</div></div>
@@ -2612,6 +3000,7 @@ function renderLobby(v) {
       <div style="display:flex;justify-content:space-between;margin-top:8px"><button class="linkbtn" id="bRulesL">Правила и роли</button><button class="linkbtn" id="bLeaveL">Выйти</button></div>`;
   }
   const s = v.settings;
+  $('#hostNote').classList.toggle('hidden', !host);
   renderSkins(v);
   $('#lbCode').textContent = A.code || '';
   $('#lbCount').textContent = `${v.players.length} из ${MafiaEngine.MAX_PLAYERS}`;
@@ -2726,6 +3115,7 @@ function leave(confirmed) {
     return;
   }
   if (A.net) A.net.close();
+  try { sessionStorage.removeItem('ymMafiaRoom'); sessionStorage.removeItem('ymMafiaHost'); } catch (e) {}
   A.leaving = true;
   setTimeout(() => { location.href = location.pathname + keepQS(); }, 400);
 }
@@ -2776,6 +3166,8 @@ document.addEventListener('click', e => {
     case 'mDeaf': A.voice.deaf = !A.voice.deaf; A.voice.gates(); t.classList.toggle('on', !A.voice.deaf); return;
     case 'mLeave': case 'bLeaveL': return leave(false);
     case 'mLeaveYes': return leave(true);
+    case 'mMicRetry': closeModal(); return micClick();
+    case 'bCopyHere': { const l = location.href; if (navigator.clipboard) navigator.clipboard.writeText(l).then(() => toast('Ссылка скопирована — вставьте её в Chrome или Safari', 'good', false, 4000)).catch(() => manualLink(l)); else manualLink(l); return; }
   }
 });
 document.addEventListener('change', e => {
@@ -2787,7 +3179,12 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !$('#start').classList.contains('hidden')) { if (document.activeElement === $('#codeIn') || QS.get('room')) join(); else create(); }
   if (e.key === 'Escape' && A.modal && A.modal !== 'error') closeModal();
 });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && A.net) wakeLock(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  A.voice.onVisible();
+  if (A.net) { wakeLock(); A.net.nudge && A.net.nudge(); }
+});
+window.addEventListener('online', () => { if (A.net && A.net.nudge) A.net.nudge(); });
 window.addEventListener('beforeunload', e => { if (A.host && A.v && A.v.phase !== 'lobby' && !A.leaving) { e.preventDefault(); e.returnValue = ''; } });
 
 /* ---------- загрузка ---------- */
@@ -2802,18 +3199,17 @@ async function boot() {
   const dev = QS.has('dev');
   const LIBS = {
     three: dev ? ['vendor/three.min.js'] : ['https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js', 'https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js', 'https://unpkg.com/three@0.128.0/build/three.min.js'],
-    peer: dev ? ['vendor/peerjs.min.js'] : ['https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js', 'https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js'],
   };
-  try { await Promise.all([loadScript(LIBS.three).catch(() => null), loadScript(LIBS.peer)]); }
-  catch (e) { $('#loading').textContent = 'Не удалось загрузить игру. Проверьте интернет и обновите страницу.'; return; }
+  await loadScript(LIBS.three).catch(() => null);
   $('#loading').classList.add('hidden');
   Scene3D.init($('#gl'));
   Scene3D.onPick(onPick);
   Scene3D.levels(s => A.voice.levelOfSeat(s));
   Narrator.onChange(() => {});
   A.look = loadLook();
-  showStart();
   setInterval(tick, 200);
+  if (!QS.get('auto') && autoResume()) return;
+  showStart();
   if (dev && QS.get('name')) {
     $('#nameIn').value = QS.get('name');
     if (QS.get('auto') === 'create') create();
