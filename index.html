@@ -1046,7 +1046,8 @@ const Narrator = (() => {
   function pickVoice() {
     if (!synth) return;
     let vs = []; try { vs = synth.getVoices().filter(v => /^ru/i.test(v.lang)); } catch (e) {}
-    const pref = [/google/i, /milena/i, /yuri/i, /natural/i, /microsoft/i];
+    // сначала ищем мужской голос — ведущий должен звучать низко и сурово
+    const pref = [/pavel|павел/i, /dmitr|дмитр/i, /yuri|юрий/i, /maxim|максим/i, /aleksandr|alexander|александр/i, /\bmale\b|мужск/i, /natural/i, /google/i, /microsoft/i, /milena/i];
     voice = null;
     for (const r of pref) { voice = vs.find(v => r.test(v.name)); if (voice) break; }
     if (!voice) voice = vs[0] || null;
@@ -1063,9 +1064,9 @@ const Narrator = (() => {
       try {
         if (!voice) pickVoice();
         const u = new SpeechSynthesisUtterance(text);
-        u.lang = 'ru-RU'; if (voice) u.voice = voice; u.rate = 1.0; u.pitch = 0.85; u.volume = Math.min(1, Sound.volume + 0.2);
+        u.lang = 'ru-RU'; if (voice) u.voice = voice; u.rate = 0.9; u.pitch = 0.5; u.volume = Math.min(1, Sound.volume + 0.2);
         // пока ведущий говорит, микрофон приглушается; длительность ограничена оценкой, чтобы микрофон не «залип»
-        const t = ++tok, est = 1200 + String(text).length * 85;
+        const t = ++tok, est = 1200 + String(text).length * 95;
         until = Math.max(until, performance.now() + est);
         u.onend = u.onerror = () => { if (t === tok) until = 0; };
         synth.speak(u);
