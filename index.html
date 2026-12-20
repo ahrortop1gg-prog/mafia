@@ -354,7 +354,7 @@ const clamp = (v, a, b, d) => { v = Number(v); return Number.isFinite(v) ? Math.
 const team = r => (ROLES[r] ? ROLES[r].team : 'town');
 // Оценка длительности фразы ведущего (мс)
 const speakMs = t => 900 + String(t).length * 68;
-const LOCATIONS = ['клуб', 'мрачный офис', 'тюрьма', 'кладбище', 'заброшка'];
+const LOCATIONS = ['клуб', 'мрачный офис', 'тюрьма', 'кладбище', 'заброшка', 'казино', 'библиотека', 'корабль', 'японский ресторан', 'винный погреб', 'особняк', 'крыша небоскрёба'];
 const cleanLook = l => (l && typeof l.skin === 'string' && /^[a-z]{2,12}$/.test(l.skin) ? { skin: l.skin, tone: clamp(l.tone, 0, 5, 1) } : null);
 
 class Game {
@@ -492,9 +492,12 @@ class Game {
     this.shuffle(roles);
     this.players.forEach((p, i) => { this.resetPlayer(p, i); p.role = roles[i]; });
     this.bump();
+    // локация выбирается один раз на всю игру; подряд не повторяется, пока не пройдут все
+    if (!this.locBag || !this.locBag.length) { this.locBag = LOCATIONS.map((x, i) => i); this.shuffle(this.locBag); if (this.locBag.length > 1 && this.locBag[this.locBag.length - 1] === this.loc) this.locBag.unshift(this.locBag.pop()); }
+    this.loc = this.locBag.pop();
     this.phase = 'deal'; this.ready = new Set(); this.log = [];
     this.deadline = this.dl(15000);
-    this.say('Добро пожаловать в город. Роли розданы — посмотрите свою карту и никому её не показывайте.');
+    this.say('Добро пожаловать в город. ' + (this.settings.locations === false ? '' : `Сегодня встречаемся здесь: ${LOCATIONS[this.loc]}. `) + 'Роли розданы — посмотрите свою карту и никому её не показывайте.');
     this.sfx('deal');
     this.later(15000, () => this.startNight());
     this.changed();
@@ -530,8 +533,7 @@ class Game {
     this.night = { acts: {}, mafiaPicks: {}, idx: -1 };
     this.players.forEach(p => { p.noVote = false; });
     this.ready = new Set(); this.votes = {};
-    const li = this.locIndex(), moved = this.day > 1 && li !== this.locIndex(this.day - 1);
-    const ms = this.say(`Ночь ${this.day}. ` + (moved ? `Мы переносимся: ${LOCATIONS[li]}. ` : '') + 'Город засыпает.');
+    const ms = this.say(`Ночь ${this.day}. Город засыпает.`);
     this.sfx('night');
     this.changed();
     this.later(Math.max(3200, ms + 600), () => this.nextStep());
@@ -889,11 +891,9 @@ class Game {
     this.changed();
   }
 
-  // локация вокруг стола: меняется каждый раунд (ночь + день)
-  locIndex(day) {
-    const d = day == null ? this.day : day;
-    if (this.settings.locations === false || d < 1 || this.phase === 'lobby' || (this.phase === 'deal' && day == null)) return 0;
-    return (d - 1) % LOCATIONS.length;
+  // локация вокруг стола: одна на всю игру, меняется от игры к игре
+  locIndex() {
+    return this.settings.locations === false ? 0 : (this.loc || 0);
   }
 
   /* ---------- что видит каждый игрок ---------- */
@@ -3955,12 +3955,600 @@ const Scene3D = (() => {
     };
   }
 
+  /* ===================== Новые локации: общие помощники ===================== */
+  const BMC = {}; const basic = (c, o) => o ? new T.MeshBasicMaterial(Object.assign({ color: c }, o)) : (BMC[c] || (BMC[c] = new T.MeshBasicMaterial({ color: c })));
+  function roomShell(grp, RX, RZ, H, fm, wm, cm) {
+    plane(grp, fm, RX * 2, RZ * 2, [0, 0, 0], [-PI / 2, 0, 0]);
+    if (cm) plane(grp, cm, RX * 2, RZ * 2, [0, H, 0], [PI / 2, 0, 0]);
+    if (wm) [[0, -RZ, 0, RX], [RX, 0, -PI / 2, RZ], [0, RZ, PI, RX], [-RX, 0, PI / 2, RZ]].forEach(([x, z, r, w]) => plane(grp, wm, w * 2, H, [x, H / 2, z], [0, r, 0]));
+  }
+  const mkLooks = o => ({
+    lobby: Object.assign({ amb: 0.3, hemi: 0.36, lamp: 1.45, moon: 0, candle: 0.5, fog: [12, 34], x1: 0.9, x2: 0.7, lit: 0.9 }, o.all, o.lobby),
+    day: Object.assign({ amb: 0.36, hemi: 0.44, lamp: 1.4, moon: 0.15, candle: 0.4, fog: [12, 34], x1: 0.8, x2: 0.6, lit: 1 }, o.all, o.day),
+    night: Object.assign({ amb: 0.05, hemi: 0.07, lamp: 0.1, moon: 0.5, candle: 0.75, fog: [10, 28], x1: 0.55, x2: 0.25, lit: 0.18 }, o.all, o.night),
+  });
+  // пламя из нескольких светящихся пятен
+  function fireAt(grp, list, x, y, z, s, col) {
+    for (let i = 0; i < 4; i++) { const f = glowSprite(grp, [x + (i - 1.5) * 0.12 * s, y + 0.12 * s, z], 0.5 * s, i % 2 ? 0xffb040 : (col || 0xff6a1a), 0.85); f.userData = { ph: i * 1.7, base: y + 0.12 * s, s }; list.push(f); }
+  }
+  const fireTick = (list, t) => list.forEach(f => { const u = f.userData, s = 0.8 + Math.sin(t / 110 + u.ph) * 0.18 + Math.random() * 0.14; f.scale.set(0.5 * u.s * s, 0.8 * u.s * s, 1); f.position.y = u.base + Math.sin(t / 150 + u.ph) * 0.04 * u.s; f.material.opacity = 0.7 + Math.random() * 0.3; });
+  const woodT = (c1, c2, n) => cv(256, 256, (g, w) => { g.fillStyle = c1; g.fillRect(0, 0, w, w); for (let i = 0; i < n; i++) { const x = i * w / n; g.fillStyle = `rgba(0,0,0,${0.05 + Math.random() * 0.16})`; g.fillRect(x, 0, w / n, w); g.fillStyle = c2; g.fillRect(x, 0, 2, w); for (let j = 0; j < 5; j++) { g.fillStyle = 'rgba(0,0,0,.35)'; g.fillRect(x, Math.random() * w, w / n, 2); } } for (let i = 0; i < 260; i++) { g.fillStyle = `rgba(${Math.random() < .5 ? '255,220,170' : '0,0,0'},${Math.random() * 0.07})`; g.fillRect(Math.random() * w, Math.random() * w, 1.5, 20 + Math.random() * 60); } });
+  const paintingT = (seed) => cv(160, 200, (g, w, h) => { const r = rng(seed); const gr = g.createLinearGradient(0, 0, 0, h); gr.addColorStop(0, `hsl(${r() * 360},30%,${18 + r() * 14}%)`); gr.addColorStop(1, `hsl(${r() * 360},35%,${8 + r() * 10}%)`); g.fillStyle = gr; g.fillRect(0, 0, w, h); const sk = ['#d9b08c', '#c99a74', '#e6c4a0'][Math.floor(r() * 3)]; g.fillStyle = `hsl(${r() * 360},30%,${14 + r() * 16}%)`; g.beginPath(); g.ellipse(w / 2, h * 0.95, w * 0.42, h * 0.36, 0, 0, 7); g.fill(); g.fillStyle = sk; g.beginPath(); g.ellipse(w / 2, h * 0.42, w * 0.17, h * 0.17, 0, 0, 7); g.fill(); g.fillRect(w / 2 - 9, h * 0.52, 18, 24); g.fillStyle = `hsl(${20 + r() * 30},${30 + r() * 30}%,${8 + r() * 30}%)`; g.beginPath(); g.ellipse(w / 2, h * 0.34, w * 0.19, h * 0.13, 0, PI, 0); g.fill(); g.fillStyle = 'rgba(0,0,0,.25)'; g.fillRect(0, 0, w, h); });
+  function framed(grp, k, tex, gold, w, h, pos, ry) {
+    plane(grp, std(0xffffff, { map: tex, roughness: 0.6 }), w, h, pos, [0, ry, 0]);
+    const f = 0.07; Fr(k, pos[0], pos[2], ry, pos[1]);
+    k.box(gold, w + f * 2, f, 0.05, [0, h / 2 + f / 2, -0.01]); k.box(gold, w + f * 2, f, 0.05, [0, -h / 2 - f / 2, -0.01]); k.box(gold, f, h, 0.05, [-w / 2 - f / 2, 0, -0.01]); k.box(gold, f, h, 0.05, [w / 2 + f / 2, 0, -0.01]); k.frame = null;
+  }
+  function chandelier(grp, k, gold, y, R, n, bulbs) {
+    k.cyl(gold, 0.02, 0.02, 0.9, [0, y + 0.55, 0], null, 6); k.tor(gold, R, 0.025, 0, [0, y, 0], [PI / 2, 0, 0]); k.tor(gold, R * 0.55, 0.02, 0, [0, y + 0.22, 0], [PI / 2, 0, 0]); k.sph(gold, 0.09, [0, y - 0.06, 0]);
+    for (let i = 0; i < n; i++) { const a = i / n * PI * 2, x = Math.sin(a) * R, z = Math.cos(a) * R; k.cyl(gold, 0.012, 0.012, 0.3, [x * 0.78, y + 0.11, z * 0.78], [0, -a, 0.9], 6, null, 'YXZ'); k.cyl(basic(0xfff2d0), 0.02, 0.025, 0.1, [x, y + 0.08, z], null, 8); bulbs.push(glowSprite(grp, [x, y + 0.17, z], 0.34, 0xffd9a0, 0.9)); }
+  }
+
+  /* ===================== Локация 6: казино ===================== */
+  function buildCasino() {
+    const grp = new T.Group(), k = new Kit(), R = rng(11), RX = 9.4, RZ = 8.6, H = 4.2;
+    const carpet = rep(cv(256, 256, (g, w) => { g.fillStyle = '#4a0a14'; g.fillRect(0, 0, w, w); g.strokeStyle = '#8a6c30'; g.lineWidth = 2.5; for (let i = -1; i < 3; i++) for (let j = -1; j < 3; j++) { const x = i * 128 + 64, y = j * 128 + 64; g.beginPath(); g.moveTo(x, y - 60); g.lineTo(x + 60, y); g.lineTo(x, y + 60); g.lineTo(x - 60, y); g.closePath(); g.stroke(); g.fillStyle = '#5c0e1a'; g.beginPath(); g.arc(x, y, 16, 0, 7); g.fill(); g.fillStyle = '#8a6c30'; g.beginPath(); g.arc(x, y, 4, 0, 7); g.fill(); } speckle(g, w, w, 3000, 0.08); }), 10, 9);
+    const wallT = rep(cv(256, 256, (g, w, h) => { g.fillStyle = '#3a0c18'; g.fillRect(0, 0, w, h); g.fillStyle = 'rgba(201,162,74,.16)'; for (let i = 0; i < 4; i++) for (let j = 0; j < 3; j++) { const x = i * 64 + 32 + (j % 2) * 32, y = j * 60 + 30; g.beginPath(); g.ellipse(x, y, 9, 20, 0, 0, 7); g.fill(); g.beginPath(); g.ellipse(x, y, 20, 6, 0, 0, 7); g.fill(); } g.fillStyle = '#2a160c'; g.fillRect(0, h * 0.7, w, h * 0.3); g.fillStyle = '#c9a24a'; g.fillRect(0, h * 0.7, w, 4); g.strokeStyle = 'rgba(0,0,0,.5)'; g.lineWidth = 3; for (let i = 0; i < 4; i++) g.strokeRect(i * 64 + 8, h * 0.75, 48, h * 0.2); }), 6, 1);
+    const ceilT = rep(cv(256, 256, (g, w) => { g.fillStyle = '#1a0a0c'; g.fillRect(0, 0, w, w); g.strokeStyle = '#8a6a2a'; g.lineWidth = 6; g.strokeRect(10, 10, w - 20, w - 20); g.strokeStyle = '#4a3214'; g.lineWidth = 3; g.strokeRect(34, 34, w - 68, w - 68); g.fillStyle = '#c9a24a'; g.beginPath(); g.arc(w / 2, w / 2, 9, 0, 7); g.fill(); }), 6, 5.5);
+    roomShell(grp, RX, RZ, H, std(0xffffff, { map: carpet, roughness: 0.96 }), std(0xffffff, { map: wallT, roughness: 0.85 }), std(0xffffff, { map: ceilT, roughness: 0.9 }));
+    const gold = std(0xd9b25a, { roughness: 0.3, metalness: 0.75 }), dark = std(0x141214, { roughness: 0.5 }), wood = std(0x3a1e12, { roughness: 0.4 }), felt = std(0x0f5a34, { roughness: 1 }), red = std(0x8a1020, { roughness: 0.7 }), chrome = std(0xc8ccd2, { roughness: 0.2, metalness: 0.85 }), leaf = std(0x2f6a34, { roughness: 0.8 }), pot = std(0x6a3a22, { roughness: 0.8 });
+    // игровые автоматы вдоль дальней стены
+    const scr = [], slotCols = [0xc0182a, 0x1a56c0, 0x7a22b0, 0x10804a, 0xd08a10, 0xc0182a, 0x1a8aa0, 0x7a22b0];
+    const reelT = ['7', '♦', '★', '♣', '♥', 'BAR'].map(s => cv(128, 96, g => { g.fillStyle = '#fdf6e0'; g.fillRect(0, 0, 128, 96); g.strokeStyle = '#222'; g.lineWidth = 3; g.strokeRect(2, 2, 124, 92); g.beginPath(); g.moveTo(43, 0); g.lineTo(43, 96); g.moveTo(86, 0); g.lineTo(86, 96); g.stroke(); g.font = s === 'BAR' ? '900 22px Arial' : '900 46px Georgia'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = s === '7' || s === '♥' || s === '♦' ? '#c0101a' : '#18181a'; [21, 64, 107].forEach(x => g.fillText(s, x, 50)); }));
+    slotCols.forEach((c, i) => {
+      const x = -6.3 + i * 1.8; Fr(k, x, -RZ + 0.5, 0);
+      const body = std(c, { roughness: 0.35, metalness: 0.2 });
+      k.box(body, 0.78, 1.0, 0.7, [0, 0.5, 0]); k.box(body, 0.78, 0.95, 0.5, [0, 1.47, -0.1]); k.box(dark, 0.7, 0.5, 0.06, [0, 1.42, 0.17]); k.box(chrome, 0.8, 0.06, 0.74, [0, 1.0, 0]); k.box(gold, 0.82, 0.12, 0.54, [0, 1.98, -0.1]);
+      k.box(chrome, 0.5, 0.08, 0.2, [0, 0.72, 0.36]); k.box(dark, 0.4, 0.02, 0.12, [0, 0.68, 0.38]); k.cyl(chrome, 0.018, 0.018, 0.42, [0.46, 1.25, 0.1], [0.5, 0, 0], 8); k.sph(std(0xd01828, { roughness: 0.3 }), 0.055, [0.46, 1.44, 0.2]);
+      [-0.2, 0, 0.2].forEach(b => k.sph(basic([0xff3040, 0xffd23f, 0x40d0ff][Math.round(b * 5) + 1]), 0.035, [b, 1.08, 0.36]));
+      const m = new T.MeshBasicMaterial({ map: reelT[i % reelT.length] }); const p = new T.Mesh(new T.PlaneGeometry(0.62, 0.42), m); p.position.copy(new T.Vector3(0, 1.42, 0.205).applyMatrix4(k.frame)); grp.add(p); scr.push({ m, i });
+      // табурет
+      Fr(k, x, -RZ + 1.45, 0); k.cyl(red, 0.2, 0.2, 0.08, [0, 0.62, 0], null, 16); k.cyl(chrome, 0.03, 0.03, 0.6, [0, 0.3, 0], null, 8); k.cyl(chrome, 0.2, 0.22, 0.03, [0, 0.015, 0], null, 16);
+    });
+    // рулетка слева
+    const wheelT = cv(256, 256, g => { g.translate(128, 128); for (let i = 0; i < 37; i++) { g.fillStyle = i === 0 ? '#0a8a3a' : (i % 2 ? '#b0101a' : '#141414'); g.beginPath(); g.moveTo(0, 0); g.arc(0, 0, 124, i / 37 * 6.283, (i + 1) / 37 * 6.283); g.fill(); } g.fillStyle = '#5a3a1a'; g.beginPath(); g.arc(0, 0, 78, 0, 7); g.fill(); g.fillStyle = '#c9a24a'; g.beginPath(); g.arc(0, 0, 20, 0, 7); g.fill(); g.strokeStyle = '#c9a24a'; g.lineWidth = 4; g.beginPath(); g.arc(0, 0, 122, 0, 7); g.stroke(); for (let i = 0; i < 4; i++) { g.rotate(PI / 2); g.fillRect(-3, 0, 6, 70); } });
+    const layT = cv(256, 128, (g, w, h) => { g.fillStyle = '#0f5a34'; g.fillRect(0, 0, w, h); g.strokeStyle = '#e8e0c0'; g.lineWidth = 2; for (let i = 0; i < 12; i++) for (let j = 0; j < 3; j++) { g.fillStyle = (i + j) % 2 ? '#b0101a' : '#141414'; g.fillRect(20 + i * 18, 20 + j * 28, 18, 28); g.strokeRect(20 + i * 18, 20 + j * 28, 18, 28); } g.strokeRect(6, 6, w - 12, h - 12); });
+    Fr(k, -6.6, 2.2, PI / 2);
+    k.box(wood, 3.4, 0.14, 1.7, [0, 0.83, 0]); k.box(felt, 3.2, 0.02, 1.5, [0, 0.905, 0]); [[-1.5, -0.7], [1.5, -0.7], [-1.5, 0.7], [1.5, 0.7]].forEach(([x, z]) => k.cyl(wood, 0.07, 0.05, 0.78, [x, 0.39, z], null, 10)); k.box(wood, 3.2, 0.1, 1.5, [0, 0.3, 0]);
+    k.cyl(wood, 0.62, 0.62, 0.12, [-0.95, 0.96, 0], null, 32); k.cyl(gold, 0.03, 0.03, 0.2, [-0.95, 1.1, 0], null, 8); k.sph(gold, 0.05, [-0.95, 1.2, 0]);
+    const wheel = new T.Mesh(new T.CircleGeometry(0.58, 40), std(0xffffff, { map: wheelT, roughness: 0.35 })); wheel.rotation.x = -PI / 2; wheel.position.copy(new T.Vector3(-0.95, 1.025, 0).applyMatrix4(k.frame)); grp.add(wheel);
+    const lay = plane(grp, std(0xffffff, { map: layT, roughness: 0.95 }), 1.9, 0.95, new T.Vector3(0.6, 0.92, 0).applyMatrix4(k.frame).toArray(), [-PI / 2, 0, PI / 2]);
+    const chipC = [0xd01828, 0x1a56c0, 0x10804a, 0x1a1a1a, 0xe8e0d0, 0xd0a010].map(c => std(c, { roughness: 0.4 }));
+    for (let i = 0; i < 14; i++) { const x = -0.2 + R() * 1.6, z = -0.55 + R() * 1.1, n = 2 + Math.floor(R() * 7), cm = chipC[Math.floor(R() * 6)]; k.cyl(cm, 0.035, 0.035, n * 0.012, [x, 0.915 + n * 0.006, z], null, 12); }
+    // барная стойка справа
+    Fr(k, RX - 1.2, -1.5, -PI / 2);
+    k.box(wood, 5.2, 1.05, 0.7, [0, 0.525, 0]); k.box(std(0x1a1a1c, { roughness: 0.15, metalness: 0.3 }), 5.4, 0.06, 0.86, [0, 1.08, 0]); k.box(gold, 5.2, 0.04, 0.04, [0, 0.25, 0.38]);
+    k.box(wood, 5.2, 2.4, 0.3, [0, 1.6, -0.95]); [1.3, 1.85, 2.4].forEach(y => k.box(std(0x241008, { roughness: 0.4 }), 5.0, 0.04, 0.34, [0, y, -0.9]));
+    const mirror = std(0x8aa0b0, { roughness: 0.08, metalness: 0.9 }); k.box(mirror, 4.8, 1.5, 0.02, [0, 1.95, -0.78]);
+    const glassC = [0x2a6a2a, 0x7a3a10, 0xb08a20, 0x1a3a7a, 0x8a1a2a, 0xd8d8d8].map(c => std(c, { roughness: 0.12, transparent: true, opacity: 0.82 }));
+    [1.32, 1.87, 2.42].forEach(y => { for (let x = -2.3; x <= 2.3; x += 0.2) { if (R() < 0.15) continue; const gm = glassC[Math.floor(R() * 6)], hh = 0.22 + R() * 0.12; k.cyl(gm, 0.035, 0.04, hh, [x, y + hh / 2, -0.88], null, 10); k.cyl(gm, 0.014, 0.02, 0.1, [x, y + hh + 0.05, -0.88], null, 8); } });
+    for (let x = -2.2; x <= 2.2; x += 1.1) { k.cyl(red, 0.19, 0.19, 0.08, [x, 0.78, 0.85], null, 16); k.cyl(chrome, 0.025, 0.025, 0.76, [x, 0.38, 0.85], null, 8); k.cyl(chrome, 0.2, 0.22, 0.03, [x, 0.015, 0.85], null, 16); }
+    [-1.8, -0.6, 0.9, 2.0].forEach(x => { k.cyl(std(0xffffff, { roughness: 0.05, transparent: true, opacity: 0.35 }), 0.04, 0.03, 0.12, [x, 1.17, 0.1], null, 10); });
+    k.box(gold, 0.3, 0.26, 0.28, [-2.35, 1.24, 0]); k.box(dark, 0.24, 0.1, 0.02, [-2.35, 1.28, 0.145]);
+    // карточный стол для блэкджека
+    Fr(k, 5.6, 5.3, -0.6);
+    k.cyl(wood, 1.15, 1.15, 0.1, [0, 0.84, 0], null, 28, [1, 1, 0.62]); k.cyl(felt, 1.05, 1.05, 0.02, [0, 0.9, 0], null, 28, [1, 1, 0.6]); k.cyl(wood, 0.14, 0.3, 0.8, [0, 0.4, 0], null, 12);
+    const cardM = std(0xf4f0e6, { roughness: 0.6 }), backM = std(0x8a1020, { roughness: 0.6 });
+    for (let i = 0; i < 9; i++) k.box(i % 3 ? cardM : backM, 0.09, 0.002, 0.13, [-0.6 + i * 0.15, 0.915 + i * 0.0004, 0.1 + Math.sin(i) * 0.12], [0, (R() - 0.5) * 0.7, 0]);
+    k.box(backM, 0.1, 0.06, 0.14, [0.75, 0.94, -0.2]);
+    for (let i = 0; i < 6; i++) k.cyl(chipC[i], 0.035, 0.035, 0.07, [-0.5 + i * 0.09, 0.945, -0.35], null, 12);
+    // столбики с бархатным канатом у входа
+    Fr(k, 0, RZ - 1.3, 0);
+    [-2.4, -1.2, 1.2, 2.4].forEach(x => { k.cyl(gold, 0.03, 0.03, 0.95, [x, 0.48, 0], null, 10); k.cyl(gold, 0.16, 0.18, 0.04, [x, 0.02, 0], null, 16); k.sph(gold, 0.06, [x, 0.98, 0]); });
+    [-1.8, 1.8].forEach(x => k.tor(red, 0.62, 0.025, PI, [x, 0.92, 0], [PI, 0, 0], [1, 0.35, 1]));
+    k.box(std(0x7a0f1c, { roughness: 0.95 }), 2.2, 0.01, 3.2, [0, 0.008, 0.3]);
+    // двери
+    Fr(k, 0, RZ - 0.04, PI); [-0.62, 0.62].forEach(x => { k.box(wood, 1.2, 2.7, 0.08, [x, 1.35, 0]); k.box(gold, 0.04, 0.5, 0.05, [x - Math.sign(x) * 0.5, 1.2, 0.06]); k.box(std(0x241008), 0.9, 1.0, 0.03, [x, 1.9, 0.045]); k.box(std(0x241008), 0.9, 0.9, 0.03, [x, 0.7, 0.045]); }); k.box(gold, 2.6, 0.12, 0.1, [0, 2.78, 0]);
+    // пальмы, статуи, картины
+    [[-RX + 0.7, -RZ + 0.7], [RX - 0.7, RZ - 0.7], [-RX + 0.7, RZ - 0.7], [RX - 0.7, -RZ + 0.7 + 12.2]].forEach(([x, z], qi) => { if (qi === 3) return; Fr(k, x, z, 0); k.cyl(pot, 0.3, 0.22, 0.5, [0, 0.25, 0], null, 12); k.cyl(std(0x4a3420), 0.05, 0.07, 1.3, [0, 1.1, 0], null, 8); for (let i = 0; i < 9; i++) { const a = i / 9 * 6.283; k.sph(leaf, 0.5, [Math.cos(a) * 0.36, 1.78 - (i % 3) * 0.05, Math.sin(a) * 0.36], [1, 0.05, 0.22], [0, -a, -0.55], 'YXZ'); } });
+    k.frame = null;
+    [[-RX + 0.03, -3.4, PI / 2, 21], [-RX + 0.03, 6.0, PI / 2, 22], [RX - 0.03, 4.6, -PI / 2, 23], [-3.6, RZ - 0.03, PI, 24], [3.6, RZ - 0.03, PI, 25]].forEach(([x, z, ry, sd]) => framed(grp, k, paintingT(sd), gold, 0.9, 1.15, [x, 2.2, z], ry));
+    // люстры
+    const bulbs = [];
+    [[-4.6, 0], [4.6, 0], [0, -4.8], [0, 4.8]].forEach(([x, z]) => { Fr(k, x, z, 0); const before = bulbs.length; chandelier(grp, k, gold, H - 1.05, 0.62, 8, bulbs); for (let i = before; i < bulbs.length; i++) { bulbs[i].position.x += x; bulbs[i].position.z += z; } });
+    k.frame = null;
+    // неоновые вывески
+    const neon1 = basic(0xffffff, { map: label('КАЗИНО', 512, 128, { font: '900 92px Georgia', color: '#ffe9a0', glow: '#ff9a1a', blur: 26 }), transparent: true });
+    plane(grp, neon1, 3.6, 0.9, [0, 3.35, -RZ + 0.05], [0, 0, 0]);
+    const neon2 = basic(0xffffff, { map: label('JACKPOT 777', 512, 128, { font: '900 66px Arial', color: '#ffb0d8', glow: '#ff2a8a', blur: 22 }), transparent: true });
+    plane(grp, neon2, 2.8, 0.7, [-RX + 0.05, 3.3, 1.2], [0, PI / 2, 0]);
+    const neon3 = basic(0xffffff, { map: label('БАР', 256, 128, { font: '900 86px Arial', color: '#a0f0ff', glow: '#1ac8ff', blur: 22 }), transparent: true });
+    plane(grp, neon3, 1.5, 0.75, [RX - 0.06, 3.5, -1.5], [0, -PI / 2, 0]);
+    k.build(grp);
+    return {
+      group: grp, table: 'club', lampPos: [0, 3.3, 0], lampDist: 18, moonPos: [0, 5, 10],
+      x1: { pos: [0, 2.6, -7.2], color: 0xffa030, dist: 10 }, x2: { pos: [7.4, 2.4, -1.5], color: 0x30c8ff, dist: 8 },
+      chair: { frame: 0x2a1408, fr: 0.35, pad: 0x7a0f1c, pr: 0.8 },
+      looks: mkLooks({ all: { ambC: 0xffe0c0, sky: 0xffd0a0, gnd: 0x2a0a10, lampC: 0xffd09a, candleC: 0xff9a3a, bg: 0x140608 }, day: { bg: 0x1c0a0c }, night: { bg: 0x060203, lampC: 0xff8a5a, moonC: 0x8a6aff } }),
+      update(t, dt, lk, kk) {
+        wheel.rotation.z -= dt * (0.5 + lk.lit);
+        scr.forEach(s => { if (Math.floor(t / 420 + s.i * 1.7) % 9 === 0) { const mp = reelT[Math.floor((t / 420 + s.i * 3)) % reelT.length]; if (s.m.map !== mp) { s.m.map = mp; s.m.needsUpdate = true; } } s.m.color.setScalar(0.35 + 0.65 * lk.lit); });
+        bulbs.forEach(b => { b.material.opacity += (lk.lit * 0.95 - b.material.opacity) * kk; });
+        const fl = Math.random() < 0.02 ? 0.5 : 1; neon1.color.setScalar((0.5 + 0.5 * lk.lit) * fl); neon2.color.setScalar(0.75 + Math.sin(t / 300) * 0.25); neon3.color.setScalar(0.8 + Math.sin(t / 470) * 0.2);
+      },
+    };
+  }
+
+  /* ===================== Локация 7: библиотека ===================== */
+  function buildLibrary() {
+    const grp = new T.Group(), k = new Kit(), R = rng(23), RX = 8.8, RZ = 8.2, H = 5.2;
+    const floorT = rep(woodT('#4a2c18', 'rgba(20,10,4,.7)', 8), 6, 6);
+    const wallT = rep(cv(128, 128, (g, w) => { g.fillStyle = '#2a1a12'; g.fillRect(0, 0, w, w); speckle(g, w, w, 800, 0.08); }), 8, 4);
+    const ceilT = rep(cv(256, 256, (g, w) => { g.fillStyle = '#20140c'; g.fillRect(0, 0, w, w); g.fillStyle = '#140c06'; g.fillRect(0, 0, w, 22); g.fillRect(0, 0, 22, w); g.strokeStyle = '#3a2414'; g.lineWidth = 4; g.strokeRect(40, 40, w - 58, w - 58); }), 5, 5);
+    roomShell(grp, RX, RZ, H, std(0xffffff, { map: floorT, roughness: 0.55 }), std(0xffffff, { map: wallT, roughness: 0.9 }), std(0xffffff, { map: ceilT, roughness: 0.9 }));
+    const wood = std(0x3a2012, { roughness: 0.5 }), woodD = std(0x24120a, { roughness: 0.55 }), gold = std(0xc9a24a, { roughness: 0.3, metalness: 0.7 }), brass = std(0xb08a3a, { roughness: 0.35, metalness: 0.65 }), leather = std(0x5a1e14, { roughness: 0.55 }), green = std(0x1f4a30, { roughness: 0.6 }), stone = std(0x6a625a, { roughness: 0.9 }), paper = std(0xeee6d2, { roughness: 0.9 }), dark = std(0x0c0a09, { roughness: 0.8 });
+    const bookM = [0x7a1a1a, 0x1a3a6a, 0x1f5a36, 0x6a4a1a, 0x3a1a4a, 0x8a6a2a, 0x2a2a2a, 0x7a3a1a, 0xb0a890, 0x144a4a].map(c => std(c, { roughness: 0.7 }));
+    // стеллаж с книгами: ширина w, высота h
+    const shelf = (x, z, ry, w, h) => {
+      Fr(k, x, z, ry);
+      k.box(woodD, w, h, 0.04, [0, h / 2, -0.2]); k.box(wood, 0.07, h, 0.44, [-w / 2, h / 2, 0]); k.box(wood, 0.07, h, 0.44, [w / 2, h / 2, 0]); k.box(wood, w + 0.14, 0.12, 0.5, [0, h + 0.06, 0]); k.box(wood, w + 0.1, 0.18, 0.48, [0, 0.09, 0]);
+      const rows = Math.floor((h - 0.2) / 0.46);
+      for (let r = 0; r < rows; r++) {
+        const y0 = 0.2 + r * 0.46; k.box(wood, w, 0.04, 0.42, [0, y0, 0]);
+        let bx = -w / 2 + 0.07;
+        while (bx < w / 2 - 0.1) {
+          const bw = 0.035 + R() * 0.05, bh = 0.26 + R() * 0.14, lean = R() < 0.06 ? 0.25 : 0;
+          if (R() < 0.05) { bx += 0.12; continue; }
+          if (R() < 0.04) { for (let q = 0; q < 3; q++) k.box(bookM[Math.floor(R() * 10)], 0.3, 0.045, 0.22, [bx + 0.15, y0 + 0.045 + q * 0.047, 0.02], [0, (R() - 0.5) * 0.3, 0]); bx += 0.34; continue; }
+          k.box(bookM[Math.floor(R() * 10)], bw, bh, 0.24 + R() * 0.06, [bx + bw / 2, y0 + 0.02 + bh / 2, 0.02], [0, 0, lean]); bx += bw + 0.004 + lean * 0.2;
+        }
+      }
+    };
+    for (let x = -7.2; x <= 7.2; x += 2.4) { if (Math.abs(x) < 1.3) continue; shelf(x, -RZ + 0.26, 0, 2.2, 4.3); }
+    for (let z = -6.6; z <= 6.6; z += 2.2) shelf(-RX + 0.26, z, PI / 2, 2.0, 4.3);
+    for (let z = -6.6; z <= 6.6; z += 2.2) { if (Math.abs(z + 0.0) < 1.2) continue; shelf(RX - 0.26, z, -PI / 2, 2.0, 4.3); }
+    [-6.2, -3.8, 3.8, 6.2].forEach(x => shelf(x, RZ - 0.26, PI, 2.2, 4.3));
+    // балкон-галерея с перилами над стеллажами
+    k.frame = null;
+    [[0, -RZ + 0.6, RX * 2, 1.2], [0, RZ - 0.6, RX * 2, 1.2]].forEach(([x, z, w, d]) => k.box(woodD, w, 0.06, 0.1, [x, 4.52, z + (z < 0 ? 0.5 : -0.5)]));
+    // камин в дальней стене
+    Fr(k, 0, -RZ + 0.25, 0);
+    k.box(stone, 2.6, 2.1, 0.5, [0, 1.05, 0]); k.box(dark, 1.5, 1.2, 0.3, [0, 0.62, 0.13]); k.box(stone, 3.0, 0.14, 0.7, [0, 2.17, 0.05]); k.box(stone, 2.0, 2.4, 0.4, [0, 3.4, -0.05]);
+    [-0.5, -0.15, 0.2, 0.5].forEach((x, i) => k.cyl(std(0x2a1a10, { roughness: 0.9 }), 0.07, 0.07, 0.9, [x * 0.9, 0.12 + (i % 2) * 0.08, 0.2], [0, 0.3 * (i - 1.5), PI / 2], 8));
+    k.box(brass, 1.7, 0.5, 0.02, [0, 0.27, 0.5]); [-0.8, 0.8].forEach(x => k.cyl(brass, 0.02, 0.02, 0.6, [x, 0.3, 0.5], null, 6));
+    k.box(woodD, 0.5, 0.62, 0.14, [0, 2.6, 0.38]); k.cyl(paper, 0.2, 0.2, 0.02, [0, 2.62, 0.455], [PI / 2, 0, 0], 20); k.cyl(gold, 0.03, 0.03, 0.26, [-0.9, 2.37, 0.2], null, 8); k.cyl(gold, 0.03, 0.03, 0.26, [0.9, 2.37, 0.2], null, 8);
+    const fires = []; fireAt(grp, fires, 0, 0.3, -RZ + 0.55, 1.5);
+    framed(grp, k, paintingT(31), gold, 1.3, 1.5, [0, 3.6, -RZ + 0.47], 0);
+    // кресла и столик у камина
+    const armchair = (x, z, ry) => { Fr(k, x, z, ry); k.box(leather, 0.8, 0.28, 0.8, [0, 0.36, 0]); k.box(leather, 0.8, 0.75, 0.2, [0, 0.82, -0.34], [-0.12, 0, 0]); [-0.42, 0.42].forEach(s => { k.box(leather, 0.18, 0.36, 0.8, [s, 0.62, 0]); k.cyl(leather, 0.1, 0.1, 0.8, [s, 0.8, 0], [PI / 2, 0, 0], 10); }); [[-0.33, -0.33], [0.33, -0.33], [-0.33, 0.33], [0.33, 0.33]].forEach(([a, b]) => k.cyl(woodD, 0.035, 0.025, 0.22, [a, 0.11, b], null, 8)); k.box(green, 0.5, 0.1, 0.5, [0, 0.55, 0.02]); };
+    armchair(-1.9, -RZ + 2.3, 0.6); armchair(1.9, -RZ + 2.3, -0.6);
+    Fr(k, 0, -RZ + 2.6, 0); k.cyl(wood, 0.4, 0.4, 0.04, [0, 0.5, 0], null, 20); k.cyl(wood, 0.04, 0.12, 0.5, [0, 0.25, 0], null, 10); k.box(bookM[0], 0.24, 0.04, 0.17, [0.05, 0.54, 0], [0, 0.4, 0]); k.cyl(paper, 0.045, 0.035, 0.07, [-0.18, 0.555, 0.1], null, 10);
+    k.frame = null; const rugT = cv(256, 256, g => { g.fillStyle = '#5a1418'; g.fillRect(0, 0, 256, 256); g.strokeStyle = '#c9a24a'; g.lineWidth = 6; g.strokeRect(14, 14, 228, 228); g.strokeStyle = '#1a2a4a'; g.lineWidth = 10; g.strokeRect(30, 30, 196, 196); for (let i = 0; i < 6; i++) for (let j = 0; j < 6; j++) { g.fillStyle = (i + j) % 2 ? '#7a2a1a' : '#1a2a4a'; g.beginPath(); g.arc(58 + i * 28, 58 + j * 28, 8, 0, 7); g.fill(); } });
+    plane(grp, std(0xffffff, { map: rugT, roughness: 1 }), 4.6, 3.0, [0, 0.012, -RZ + 2.6], [-PI / 2, 0, 0]);
+    // лестница на рельсе, глобус, письменный стол, часы
+    Fr(k, -RX + 0.75, 2.6, PI / 2); [-0.25, 0.25].forEach(s => k.box(wood, 0.05, 4.4, 0.06, [s, 2.15, 0.25], [0.16, 0, 0])); for (let i = 0; i < 11; i++) k.box(wood, 0.5, 0.04, 0.1, [0, 0.3 + i * 0.38, 0.56 - i * 0.062]);
+    Fr(k, 5.6, 4.9, 0.4); k.cyl(wood, 0.3, 0.36, 0.06, [0, 0.03, 0], null, 16); k.cyl(wood, 0.04, 0.05, 0.75, [0, 0.4, 0], null, 8); k.tor(brass, 0.4, 0.018, 0, [0, 1.15, 0], [0, 0, 0.4]);
+    const globeT = cv(256, 128, (g, w, h) => { g.fillStyle = '#2a5a7a'; g.fillRect(0, 0, w, h); g.fillStyle = '#8a9a4a'; for (let i = 0; i < 26; i++) { g.beginPath(); g.ellipse(Math.random() * w, 20 + Math.random() * 90, 8 + Math.random() * 26, 5 + Math.random() * 16, Math.random() * 3, 0, 7); g.fill(); } g.strokeStyle = 'rgba(255,255,255,.2)'; for (let i = 0; i < 8; i++) { g.beginPath(); g.moveTo(i * 32, 0); g.lineTo(i * 32, h); g.stroke(); } g.fillStyle = 'rgba(120,80,30,.25)'; g.fillRect(0, 0, w, h); });
+    const globe = new T.Mesh(new T.SphereGeometry(0.36, 24, 16), std(0xffffff, { map: globeT, roughness: 0.5 })); globe.position.set(5.6, 1.15, 4.9); globe.rotation.z = 0.4; grp.add(globe);
+    Fr(k, -5.2, 4.6, 2.4); k.box(wood, 1.9, 0.06, 0.95, [0, 0.78, 0]); k.box(woodD, 0.5, 0.74, 0.85, [-0.65, 0.38, 0]); k.box(woodD, 0.5, 0.74, 0.85, [0.65, 0.38, 0]); k.box(green, 1.2, 0.006, 0.6, [0, 0.813, 0.05]);
+    k.cyl(brass, 0.08, 0.1, 0.03, [0.6, 0.83, -0.2], null, 12); k.cyl(brass, 0.012, 0.012, 0.3, [0.6, 0.98, -0.2], null, 6); k.cyl(std(0x1f6a40, { roughness: 0.25 }), 0.07, 0.07, 0.3, [0.5, 1.13, -0.2], [0, 0, PI / 2], 12);
+    const deskGlow = glowSprite(grp, new T.Vector3(0.5, 1.02, -0.2).applyMatrix4(k.frame).toArray(), 0.9, 0xb8ffb0, 0.5);
+    [0, 1, 2, 3].forEach(i => k.box(paper, 0.21, 0.003, 0.29, [-0.4 + i * 0.12, 0.818 + i * 0.003, 0.1], [0, R() - 0.5, 0])); k.box(bookM[3], 0.3, 0.06, 0.22, [-0.6, 0.84, -0.2], [0, 0.2, 0]); k.cyl(dark, 0.03, 0.03, 0.07, [0.15, 0.845, -0.25], null, 8);
+    armchair(-5.9, 5.4, 2.4 + PI);
+    Fr(k, RX - 0.35, 0, -PI / 2); k.box(woodD, 0.6, 2.5, 0.4, [0, 1.25, 0]); k.box(wood, 0.7, 0.12, 0.46, [0, 2.56, 0]); k.box(dark, 0.42, 1.1, 0.02, [0, 0.9, 0.205]); k.cyl(paper, 0.2, 0.2, 0.02, [0, 2.1, 0.21], [PI / 2, 0, 0], 20); k.cyl(brass, 0.07, 0.07, 0.02, [0, 0.7, 0.2], [PI / 2, 0, 0], 12);
+    const pend = new T.Mesh(new T.BoxGeometry(0.015, 0.7, 0.015), brass); pend.geometry.translate(0, -0.35, 0); pend.position.set(RX - 0.56, 1.55, 0); grp.add(pend);
+    // стопки книг на полу, свитки, свечи
+    k.frame = null;
+    for (let i = 0; i < 12; i++) { const a = R() * 6.283, r = 4.4 + R() * 2.6, x = Math.sin(a) * r, z = Math.cos(a) * r, n = 2 + Math.floor(R() * 6); for (let q = 0; q < n; q++) k.box(bookM[Math.floor(R() * 10)], 0.3, 0.05, 0.22, [x, 0.025 + q * 0.052, z], [0, R() * 3, 0]); }
+    const cand = []; [[-3.4, RZ - 0.6], [3.4, RZ - 0.6], [-RX + 0.7, -0.2], [RX - 0.7, 3.2], [RX - 0.7, -3.4]].forEach(([x, z]) => { k.cyl(brass, 0.12, 0.16, 0.04, [x, 0.02, z], null, 12); k.cyl(brass, 0.025, 0.025, 1.5, [x, 0.75, z], null, 8); [-0.16, 0, 0.16].forEach(o => { k.cyl(brass, 0.04, 0.02, 0.05, [x + o, 1.5, z], null, 8); k.cyl(paper, 0.018, 0.018, 0.16, [x + o, 1.6, z], null, 6); const f = glowSprite(grp, [x + o, 1.73, z], 0.22, 0xffb050, 0.9); f.userData = { candle: 1 }; cand.push(f); }); });
+    // высокое окно над дверью и дверь
+    Fr(k, 0, RZ - 0.04, PI); k.box(wood, 1.4, 2.6, 0.08, [0, 1.3, 0]); k.box(gold, 0.05, 0.3, 0.05, [0.5, 1.2, 0.06]); k.box(woodD, 1.7, 0.14, 0.12, [0, 2.68, 0]);
+    const winN = cv(128, 192, (g, w, h) => { const gr = g.createLinearGradient(0, 0, 0, h); gr.addColorStop(0, '#0a1230'); gr.addColorStop(1, '#1a2a4a'); g.fillStyle = gr; g.fillRect(0, 0, w, h); g.fillStyle = '#f4f0d8'; g.beginPath(); g.arc(84, 54, 20, 0, 7); g.fill(); for (let i = 0; i < 40; i++) { g.fillStyle = `rgba(255,255,255,${Math.random()})`; g.fillRect(Math.random() * w, Math.random() * h, 1.5, 1.5); } g.strokeStyle = '#1a0e08'; g.lineWidth = 6; g.strokeRect(0, 0, w, h); g.beginPath(); g.moveTo(w / 2, 0); g.lineTo(w / 2, h); g.moveTo(0, h / 3); g.lineTo(w, h / 3); g.moveTo(0, h * 2 / 3); g.lineTo(w, h * 2 / 3); g.stroke(); });
+    const winM = basic(0xffffff, { map: winN }); plane(grp, winM, 1.3, 1.6, [0, 3.75, RZ - 0.03], [0, PI, 0]);
+    const bulbs = []; k.frame = null; chandelier(grp, k, brass, H - 1.2, 0.8, 10, bulbs);
+    k.build(grp);
+    return {
+      group: grp, table: 'ruins', lampPos: [0, 3.9, 0], lampDist: 17, moonPos: [0, 6, 12],
+      x1: { pos: [0, 0.9, -RZ + 1.2], color: 0xff7a2a, dist: 9 }, x2: { pos: [-5.0, 1.4, 4.4], color: 0x9aff9a, dist: 5 },
+      chair: { frame: 0x2a160c, fr: 0.45, pad: 0x1f4a30, pr: 0.8 },
+      looks: mkLooks({ all: { ambC: 0xffe6c8, sky: 0xffd8a8, gnd: 0x1a0e08, lampC: 0xffd4a0, bg: 0x0e0805, x1: 1.5, x2: 0.7 }, night: { bg: 0x040302, x1: 1.1, moonC: 0x7d96ff, lampC: 0xffb070 } }),
+      flicker(t) { return 0.93 + Math.sin(t / 130) * 0.04 + Math.random() * 0.04; },
+      update(t, dt, lk, kk) {
+        fireTick(fires, t); cand.forEach(f => { const s = 1 + Math.random() * 0.15; f.scale.set(0.2 * s, 0.3 * s, 1); });
+        bulbs.forEach(b => { b.material.opacity += (lk.lit * 0.9 - b.material.opacity) * kk; });
+        globe.rotation.y += dt * 0.15; pend.rotation.z = Math.sin(t / 500) * 0.2; deskGlow.material.opacity = 0.35 + lk.lit * 0.2; winM.color.setScalar(0.6 + (1 - lk.lit) * 0.4);
+      },
+    };
+  }
+
+  /* ===================== Локация 8: корабль ===================== */
+  function buildShip() {
+    const grp = new T.Group(), k = new Kit(), R = rng(57), RX = 8.4, RZ = 6.6, H = 3.5;
+    const deckT = rep(woodT('#5a3a22', 'rgba(15,8,3,.85)', 6), 6, 5);
+    const hullT = rep((() => { const t = woodT('#4a2e1a', 'rgba(15,8,3,.9)', 5); t.rotation = PI / 2; return t; })(), 2, 8);
+    roomShell(grp, RX, RZ, H, std(0xffffff, { map: deckT, roughness: 0.7 }), std(0xffffff, { map: hullT, roughness: 0.75 }), std(0xffffff, { map: deckT, roughness: 0.8, color: 0x8a7a6a }));
+    const wood = std(0x4a2c18, { roughness: 0.6 }), woodD = std(0x2a180c, { roughness: 0.65 }), brass = std(0xc09a44, { roughness: 0.3, metalness: 0.75 }), iron = std(0x2a2c2e, { roughness: 0.5, metalness: 0.6 }), rope = std(0xb89a62, { roughness: 0.95 }), canvas = std(0xd8ccae, { roughness: 0.95 }), paper = std(0xe8d8b0, { roughness: 0.9 }), glassG = std(0x2a6a3a, { roughness: 0.12, transparent: true, opacity: 0.8 });
+    // шпангоуты и потолочные балки
+    k.frame = null;
+    for (let x = -7.5; x <= 7.5; x += 2.5) { k.box(woodD, 0.22, 0.26, RZ * 2, [x, H - 0.13, 0]); [-1, 1].forEach(s => { k.box(woodD, 0.22, H, 0.2, [x, H / 2, s * (RZ - 0.1)]); k.box(woodD, 0.22, 0.9, 0.22, [x, H - 0.55, s * (RZ - 0.45)], [s * 0.78, 0, 0]); }); }
+    [-1, 1].forEach(s => { k.box(woodD, RX * 2, 0.24, 0.14, [0, 1.05, s * (RZ - 0.07)]); k.box(woodD, RX * 2, 0.2, 0.12, [0, 0.1, s * (RZ - 0.06)]); });
+    // иллюминаторы с морем
+    const seaT = [0, 1].map(n => cv(128, 128, (g, w) => { const gr = g.createLinearGradient(0, 0, 0, w); if (n) { gr.addColorStop(0, '#060c1e'); gr.addColorStop(0.5, '#0c1a34'); gr.addColorStop(0.52, '#06202e'); gr.addColorStop(1, '#03121c'); } else { gr.addColorStop(0, '#7ab4dc'); gr.addColorStop(0.5, '#c8e4f0'); gr.addColorStop(0.52, '#1a6a8a'); gr.addColorStop(1, '#0c4460'); } g.fillStyle = gr; g.fillRect(0, 0, w, w); if (n) { g.fillStyle = '#f0ecd0'; g.beginPath(); g.arc(88, 30, 11, 0, 7); g.fill(); } g.strokeStyle = 'rgba(255,255,255,.35)'; for (let i = 0; i < 9; i++) { const y = 70 + i * 6; g.beginPath(); g.moveTo(Math.random() * 40, y); g.lineTo(60 + Math.random() * 60, y); g.stroke(); } }));
+    const ports = [];
+    for (let x = -6.25; x <= 6.25; x += 2.5) [-1, 1].forEach(s => { const m = basic(0xffffff, { map: seaT[1] }); const p = new T.Mesh(new T.CircleGeometry(0.34, 24), m); p.position.set(x, 1.95, s * (RZ - 0.03)); p.rotation.y = s > 0 ? PI : 0; grp.add(p); ports.push(m); k.tor(brass, 0.36, 0.045, 0, [x, 1.95, s * (RZ - 0.04)]); for (let i = 0; i < 6; i++) { const a = i / 6 * 6.283; k.sph(brass, 0.02, [x + Math.cos(a) * 0.36, 1.95 + Math.sin(a) * 0.36, s * (RZ - 0.09)]); } });
+    // бочки, ящики, мешки
+    const barrel = (x, z, y, lying, ry) => { Fr(k, x, z, ry || 0, y || 0); const rot = lying ? [PI / 2, 0, 0] : null, p = lying ? [0, 0.34, 0] : [0, 0.45, 0]; k.cyl(wood, 0.3, 0.3, 0.9, p, rot, 14); k.cyl(wood, 0.34, 0.34, 0.5, p, rot, 14); [-0.34, -0.12, 0.12, 0.34].forEach(o => k.cyl(iron, 0.345 - Math.abs(o) * 0.12, 0.345 - Math.abs(o) * 0.12, 0.04, lying ? [0, 0.34, o] : [0, 0.45 + o, 0], rot, 14)); };
+    [[-7.4, -5.6], [-6.7, -5.7], [-7.4, -4.9], [7.3, 5.5], [6.5, 5.7], [7.4, 4.7], [-7.4, 5.6], [3.6, -5.9]].forEach(([x, z]) => barrel(x, z));
+    barrel(-7.05, -5.4, 0.9); barrel(6.9, 5.4, 0.9); barrel(5.4, -5.8, 0, true, 0.2); barrel(4.6, -5.8, 0, true, -0.1); barrel(5.0, -5.8, 0.58, true, 0.05);
+    const crate = (x, z, s, y, ry) => { Fr(k, x, z, ry || 0, y || 0); k.box(wood, s, s, s, [0, s / 2, 0]); [[-1, -1], [1, -1], [-1, 1], [1, 1]].forEach(([a, b]) => k.box(woodD, 0.07, s + 0.02, 0.07, [a * s / 2, s / 2, b * s / 2])); [0.04, s - 0.04].forEach(yy => { k.box(woodD, s + 0.04, 0.07, 0.05, [0, yy, s / 2]); k.box(woodD, s + 0.04, 0.07, 0.05, [0, yy, -s / 2]); }); };
+    crate(-2.6, -5.9, 0.8, 0, 0.1); crate(-1.7, -5.95, 0.6, 0, -0.2); crate(-2.5, -5.9, 0.55, 0.8, 0.5); crate(7.5, -2.2, 0.9, 0, 0); crate(7.55, -1.2, 0.7, 0, 0.3); crate(-7.5, 1.6, 0.8, 0, 0.1); crate(-7.5, 1.6, 0.6, 0.8, 0.6);
+    k.frame = null; [[7.3, 1.6], [7.5, 2.4], [6.9, 2.1], [-4.6, 5.8], [-5.3, 5.9]].forEach(([x, z], i) => k.sph(canvas, 0.42, [x, 0.26 + (i === 2 ? 0.34 : 0), z], [1, 0.62, 0.78], [0, i, 0]));
+    // канаты, сеть, якорь, штурвал, карта
+    [[2.2, 5.9], [-6.2, -1.4]].forEach(([x, z]) => { for (let i = 0; i < 5; i++) k.tor(rope, 0.3 - i * 0.012, 0.045, 0, [x, 0.05 + i * 0.085, z], [PI / 2, 0, 0]); });
+    Fr(k, 0, RZ - 0.12, PI); k.tor(wood, 0.62, 0.05, 0, [0, 2.0, 0]); k.tor(wood, 0.22, 0.04, 0, [0, 2.0, 0]); for (let i = 0; i < 8; i++) { const a = i / 8 * 6.283; k.cyl(wood, 0.028, 0.028, 1.6, [0, 2.0, 0.01], [0, 0, a], 8); k.sph(wood, 0.05, [Math.sin(a) * 0.8, 2.0 + Math.cos(a) * 0.8, 0.01]); } k.cyl(brass, 0.08, 0.08, 0.1, [0, 2.0, 0.03], [PI / 2, 0, 0], 12);
+    Fr(k, -RX + 0.12, -3.2, PI / 2); k.cyl(iron, 0.04, 0.04, 1.5, [0, 1.4, 0], null, 8); k.tor(iron, 0.12, 0.03, 0, [0, 2.24, 0]); k.box(iron, 0.7, 0.07, 0.07, [0, 1.95, 0]); k.tor(iron, 0.5, 0.05, PI, [0, 0.95, 0], [0, 0, PI]); [-0.5, 0.5].forEach(s => k.cyl(iron, 0, 0.09, 0.22, [s, 1.02, 0], [0, 0, s * 0.5], 4));
+    const mapT = cv(256, 192, (g, w, h) => { g.fillStyle = '#d8c090'; g.fillRect(0, 0, w, h); grime(g, w, h, 20, 0.25, '120,80,30'); g.fillStyle = '#b89a5a'; for (let i = 0; i < 7; i++) { g.beginPath(); g.ellipse(30 + Math.random() * 200, 30 + Math.random() * 130, 14 + Math.random() * 30, 10 + Math.random() * 22, Math.random() * 3, 0, 7); g.fill(); } g.strokeStyle = '#7a1a10'; g.setLineDash([6, 5]); g.lineWidth = 2; g.beginPath(); g.moveTo(30, 150); g.quadraticCurveTo(110, 40, 200, 90); g.stroke(); g.setLineDash([]); g.font = '900 26px Georgia'; g.fillStyle = '#a0100a'; g.fillText('✕', 196, 100); g.strokeStyle = '#4a3214'; g.lineWidth = 3; g.strokeRect(4, 4, w - 8, h - 8); g.beginPath(); g.arc(40, 40, 20, 0, 7); g.stroke(); });
+    plane(grp, std(0xffffff, { map: mapT, roughness: 0.9 }), 1.7, 1.25, [RX - 0.04, 1.95, 0.2], [0, -PI / 2, 0]);
+    const netT = cv(128, 128, g => { g.clearRect(0, 0, 128, 128); g.strokeStyle = 'rgba(190,160,100,.9)'; g.lineWidth = 2; for (let i = -128; i < 256; i += 16) { g.beginPath(); g.moveTo(i, 0); g.lineTo(i + 128, 128); g.moveTo(i + 128, 0); g.lineTo(i, 128); g.stroke(); } });
+    plane(grp, std(0xffffff, { map: rep(netT, 3, 2), transparent: true, roughness: 1, side: T.DoubleSide }), 3.2, 1.9, [-RX + 0.3, 2.2, 3.4], [0.25, PI / 2, 0]);
+    // гамаки, пушка, штурманский стол
+    k.frame = null; [[-4.2, 4.9], [4.4, -4.7]].forEach(([x, z]) => { k.tor(canvas, 1.5, 0.07, PI * 0.5, [x, 3.05, z], [0, 0, PI * 1.25], [1, 1, 7]); });
+    Fr(k, -7.1, -1.4 + 4.4 - 6.2 + 3.2, PI / 2 + 0.1); k.cyl(iron, 0.14, 0.2, 1.5, [0, 0.62, 0.2], [PI / 2 - 0.08, 0, 0], 14); k.sph(iron, 0.21, [0, 0.56, -0.56]); k.box(wood, 0.6, 0.3, 1.1, [0, 0.28, 0]); [[-0.34, -0.36], [0.34, -0.36], [-0.34, 0.36], [0.34, 0.36]].forEach(([a, b]) => k.cyl(woodD, 0.17, 0.17, 0.08, [a, 0.17, b], [0, 0, PI / 2], 12));
+    for (let i = 0; i < 6; i++) k.sph(iron, 0.09, [0.75 + (i % 3) * 0.19, 0.09 + (i > 2 ? 0.15 : 0), 0.5 + (i > 2 ? 0.1 : 0)]);
+    Fr(k, 5.4, 4.7, -0.5); k.box(wood, 1.6, 0.06, 0.9, [0, 0.8, 0]); [[-0.7, -0.38], [0.7, -0.38], [-0.7, 0.38], [0.7, 0.38]].forEach(([a, b]) => k.box(woodD, 0.08, 0.78, 0.08, [a, 0.39, b])); k.box(paper, 1.1, 0.004, 0.7, [0, 0.834, 0], [0, 0.1, 0]); k.cyl(brass, 0.07, 0.07, 0.03, [0.45, 0.85, 0.2], null, 14); k.cyl(brass, 0.02, 0.03, 0.34, [-0.5, 0.86, -0.25], [0, 0.6, PI / 2], 8);
+    k.cyl(glassG, 0.05, 0.06, 0.22, [0.6, 0.94, -0.25], null, 10); k.cyl(glassG, 0.02, 0.02, 0.1, [0.6, 1.1, -0.25], null, 8); k.cyl(paper, 0.02, 0.02, 0.16, [-0.2, 0.92, 0.3], null, 6);
+    // лестница на палубу и люк
+    Fr(k, 0, -RZ + 0.5, 0); [-0.42, 0.42].forEach(s => k.box(woodD, 0.07, H + 0.3, 0.14, [s, H / 2, 0.3], [0.3, 0, 0])); for (let i = 0; i < 9; i++) k.box(wood, 0.8, 0.05, 0.22, [0, 0.3 + i * 0.36, 0.78 - i * 0.11]);
+    k.frame = null; k.box(basic(0x1a2a44), 1.2, 0.02, 1.0, [0, H - 0.01, -RZ + 0.8]);
+    // качающиеся фонари
+    const lamps = [];
+    [[-4.2, 0], [4.2, 0], [0, -3.6], [0, 3.6]].forEach(([x, z], i) => { const g2 = new T.Group(); g2.position.set(x, H - 0.26, z); const kk = new Kit(); kk.cyl(iron, 0.008, 0.008, 0.5, [0, -0.25, 0], null, 5); kk.cyl(brass, 0.1, 0.13, 0.05, [0, -0.5, 0], null, 10); kk.cyl(std(0xffe2a0, { roughness: 0.2, transparent: true, opacity: 0.55, emissive: 0xffa040, emissiveIntensity: 0.6 }), 0.09, 0.09, 0.22, [0, -0.64, 0], null, 10); kk.cyl(brass, 0.12, 0.1, 0.05, [0, -0.77, 0], null, 10); kk.build(g2); const gl = glowSprite(g2, [0, -0.64, 0], 0.8, 0xffb050, 0.8); grp.add(g2); lamps.push({ g: g2, gl, ph: i * 1.3 }); });
+    k.build(grp);
+    return {
+      group: grp, table: 'ruins', lampPos: [0, 2.9, 0], lampDist: 15, moonPos: [0, 3, 12],
+      x1: { pos: [-4.2, 2.4, 0], color: 0xffa040, dist: 8 }, x2: { pos: [4.2, 2.4, 0], color: 0xffa040, dist: 8 },
+      chair: { frame: 0x3a2212, fr: 0.7, pad: 0x6a5a3a, pr: 0.95 },
+      looks: mkLooks({ all: { ambC: 0xffe0b8, sky: 0xffd0a0, gnd: 0x140c06, lampC: 0xffc070, bg: 0x0c0704, x1: 1.0, x2: 1.0, sea: 0 }, lobby: { sea: 1 }, night: { bg: 0x030405, sea: 1, x1: 0.7, x2: 0.7, lamp: 0.18 } }),
+      flicker(t) { return 0.9 + Math.sin(t / 700) * 0.07 + Math.random() * 0.03; },
+      update(t, dt, lk, kk) {
+        lamps.forEach(l => { l.g.rotation.z = Math.sin(t / 900 + l.ph) * 0.14; l.g.rotation.x = Math.cos(t / 1100 + l.ph) * 0.08; l.gl.material.opacity = (0.35 + lk.lit * 0.45) * (0.9 + Math.random() * 0.1); });
+        ports.forEach(m => { const mp = seaT[lk.sea ? 1 : 0]; if (m.map !== mp) { m.map = mp; m.needsUpdate = true; } });
+      },
+    };
+  }
+
+  /* ===================== Локация 9: японский ресторан ===================== */
+  function buildJapan() {
+    const grp = new T.Group(), k = new Kit(), R = rng(88), RX = 8.6, RZ = 8.0, H = 3.6;
+    const tatami = rep(cv(256, 256, (g, w) => { g.fillStyle = '#9a8c54'; g.fillRect(0, 0, w, w); for (let i = 0; i < w; i += 3) { g.fillStyle = `rgba(90,80,30,${0.05 + Math.random() * 0.1})`; g.fillRect(i, 0, 1.5, w); } g.fillStyle = '#1e1a14'; g.fillRect(0, 0, w, 9); g.fillRect(0, 0, 9, w); g.fillRect(0, w / 2 - 4, w / 2, 9); g.fillRect(w / 2 - 4, w / 2, 9, w / 2); }), 8, 7.5);
+    const ceilT = rep(woodT('#3a2414', 'rgba(10,5,2,.9)', 4), 6, 6);
+    roomShell(grp, RX, RZ, H, std(0xffffff, { map: tatami, roughness: 0.95 }), null, std(0xffffff, { map: ceilT, roughness: 0.8 }));
+    const wood = std(0x2a1a10, { roughness: 0.55 }), woodL = std(0x8a5a30, { roughness: 0.6 }), redL = std(0xa81c1c, { roughness: 0.5 }), black = std(0x121010, { roughness: 0.35 }), bamboo = std(0x6a8a3a, { roughness: 0.6 }), bambooD = std(0x4a6a2a, { roughness: 0.6 }), white = std(0xf2ede0, { roughness: 0.6 }), stone = std(0x6a6a66, { roughness: 0.95 }), gold = std(0xc9a24a, { roughness: 0.3, metalness: 0.7 });
+    // стены-сёдзи: светящаяся бумага в деревянной решётке
+    const shojiT = cv(256, 256, (g, w) => { g.fillStyle = '#f4ecd4'; g.fillRect(0, 0, w, w); grime(g, w, w, 8, 0.08, '200,170,110'); g.fillStyle = '#2a1a10'; for (let i = 0; i <= 4; i++) { g.fillRect(i * 64 - 3, 0, 6, w); } for (let j = 0; j <= 3; j++) g.fillRect(0, j * 85 - 3, w, 6); g.fillRect(0, w - 70, w, 70); g.fillStyle = '#3a2416'; g.fillRect(6, w - 64, w - 12, 58); });
+    const shoji = basic(0xffffff, { map: rep(shojiT, 6, 1) }), shojiZ = basic(0xffffff, { map: rep(shojiT.clone(), 5.5, 1) }); shojiZ.map.needsUpdate = true;
+    [[0, -RZ, 0, RX, shoji], [RX, 0, -PI / 2, RZ, shojiZ], [0, RZ, PI, RX, shoji], [-RX, 0, PI / 2, RZ, shojiZ]].forEach(([x, z, r, w, m]) => plane(grp, m, w * 2, H - 0.3, [x, (H - 0.3) / 2, z], [0, r, 0]));
+    k.frame = null; [[0, -RZ + 0.06, RX * 2, 0.12], [0, RZ - 0.06, RX * 2, 0.12]].forEach(([x, z, w, d]) => k.box(wood, w, 0.3, d, [x, H - 0.15, z])); [[-RX + 0.06, 0], [RX - 0.06, 0]].forEach(([x, z]) => k.box(wood, 0.12, 0.3, RZ * 2, [x, H - 0.15, z]));
+    for (let x = -RX; x <= RX; x += RX / 2) [-1, 1].forEach(s => k.box(wood, 0.16, H, 0.16, [x, H / 2, s * (RZ - 0.08)])); for (let z = -RZ / 2; z <= RZ / 2; z += RZ / 2) [-1, 1].forEach(s => k.box(wood, 0.16, H, 0.16, [s * (RX - 0.08), H / 2, z]));
+    for (let x = -6; x <= 6; x += 3) k.box(wood, 0.14, 0.18, RZ * 2, [x, H - 0.09, 0]);
+    // суши-бар у дальней стены
+    Fr(k, 0, -RZ + 1.3, 0);
+    k.box(woodL, 6.4, 0.08, 0.9, [0, 1.02, 0]); k.box(wood, 6.2, 0.98, 0.7, [0, 0.49, -0.05]); k.box(black, 6.2, 0.3, 0.3, [0, 1.25, -0.3]); k.box(std(0xbfe8f0, { roughness: 0.05, transparent: true, opacity: 0.3 }), 6.0, 0.28, 0.02, [0, 1.24, -0.14]);
+    const fishM = [0xff7a5a, 0xffa07a, 0xf4f0e4, 0xd8281c, 0xf2c84a, 0x2a2a2a].map(c => std(c, { roughness: 0.5 }));
+    for (let x = -2.9; x <= 2.9; x += 0.16) { if (R() < 0.2) continue; k.box(white, 0.09, 0.035, 0.045, [x, 1.13, -0.3 + (R() - 0.5) * 0.14]); k.box(fishM[Math.floor(R() * 5)], 0.1, 0.02, 0.05, [x, 1.158, -0.3]); }
+    for (let x = -2.6; x <= 2.6; x += 1.3) { k.cyl(black, 0.17, 0.14, 0.02, [x, 1.07, 0.2], null, 16); for (let i = 0; i < 5; i++) { const a = i / 5 * 6.283; k.cyl(fishM[5], 0.035, 0.035, 0.04, [x + Math.cos(a) * 0.09, 1.1, 0.2 + Math.sin(a) * 0.09], null, 10); k.cyl(white, 0.026, 0.026, 0.042, [x + Math.cos(a) * 0.09, 1.1, 0.2 + Math.sin(a) * 0.09], null, 10); k.cyl(fishM[i % 5], 0.012, 0.012, 0.044, [x + Math.cos(a) * 0.09, 1.1, 0.2 + Math.sin(a) * 0.09], null, 8); } k.box(woodL, 0.012, 0.012, 0.3, [x + 0.3, 1.066, 0.2], [0, 0.2, 0]); k.box(woodL, 0.012, 0.012, 0.3, [x + 0.33, 1.066, 0.2], [0, 0.05, 0]); k.cyl(white, 0.04, 0.03, 0.035, [x - 0.3, 1.078, 0.15], null, 10); }
+    for (let x = -2.6; x <= 2.6; x += 1.3) { k.cyl(redL, 0.2, 0.2, 0.07, [x, 0.6, 0.85], null, 16); k.cyl(wood, 0.03, 0.03, 0.58, [x, 0.3, 0.85], null, 8); k.cyl(wood, 0.18, 0.2, 0.03, [x, 0.015, 0.85], null, 14); }
+    // полки с сакэ и чайниками
+    k.box(wood, 6.0, 0.05, 0.3, [0, 1.9, -1.05]); k.box(wood, 6.0, 0.05, 0.3, [0, 2.5, -1.05]);
+    for (let x = -2.8; x <= 2.8; x += 0.28) { const y = R() < 0.5 ? 1.93 : 2.53, t = R(); if (t < 0.5) { const m = t < 0.25 ? white : std(0x2a4a6a, { roughness: 0.3 }); k.cyl(m, 0.05, 0.06, 0.2, [x, y + 0.1, -1.05], null, 10); k.cyl(m, 0.02, 0.03, 0.08, [x, y + 0.24, -1.05], null, 8); } else if (t < 0.75) { k.sph(black, 0.09, [x, y + 0.08, -1.05], [1, 0.8, 1]); k.cyl(black, 0.012, 0.02, 0.1, [x + 0.1, y + 0.1, -1.05], [0, 0, -0.9], 6); } else k.cyl(redL, 0.06, 0.04, 0.07, [x, y + 0.035, -1.05], null, 10); }
+    // норэн над баром и свиток
+    k.frame = null;
+    const norenT = cv(512, 128, (g, w, h) => { for (let i = 0; i < 5; i++) { g.fillStyle = '#1a2a5a'; g.fillRect(i * 102 + 2, 0, 98, h - 6 - (i % 2) * 6); } g.font = '900 70px serif'; g.fillStyle = '#f4ecd4'; g.textAlign = 'center'; ['寿', '司', '酒', '魚', '茶'].forEach((c, i) => g.fillText(c, i * 102 + 51, 86)); });
+    plane(grp, std(0xffffff, { map: norenT, transparent: true, roughness: 0.9, side: T.DoubleSide }), 6.2, 0.9, [0, 3.0, -RZ + 1.75], null);
+    const scrollT = cv(128, 320, (g, w, h) => { g.fillStyle = '#efe6cc'; g.fillRect(0, 0, w, h); g.fillStyle = '#8a1a1a'; g.fillRect(0, 0, w, 16); g.fillRect(0, h - 16, w, 16); g.font = '900 64px serif'; g.fillStyle = '#141210'; g.textAlign = 'center'; ['真', '実', '夜'].forEach((c, i) => g.fillText(c, w / 2, 96 + i * 82)); g.fillStyle = '#b01818'; g.fillRect(84, 270, 26, 26); });
+    [[-RX + 0.05, 4.2, PI / 2], [RX - 0.05, -3.6, -PI / 2]].forEach(([x, z, ry]) => plane(grp, std(0xffffff, { map: scrollT, roughness: 0.9 }), 0.7, 1.75, [x, 1.95, z], [0, ry, 0]));
+    // бумажные фонари
+    const lants = [];
+    const lantM = std(0xd82a1c, { roughness: 0.6, emissive: 0xff3a1a, emissiveIntensity: 0.55 });
+    [[-5.4, -3], [5.4, -3], [-5.4, 3.4], [5.4, 3.4], [0, 5.6], [-2.8, -6.0], [2.8, -6.0], [0, -3.4]].forEach(([x, z], i) => { k.cyl(black, 0.006, 0.006, 0.5, [x, H - 0.25, z], null, 5); k.sph(lantM, 0.26, [x, H - 0.78, z], [1, 1.2, 1]); k.cyl(black, 0.12, 0.12, 0.05, [x, H - 0.48, z], null, 12); k.cyl(black, 0.12, 0.12, 0.05, [x, H - 1.08, z], null, 12); k.cyl(gold, 0.004, 0.004, 0.22, [x, H - 1.2, z], null, 4); lants.push(glowSprite(grp, [x, H - 0.78, z], 1.5, 0xff5a2a, 0.5)); });
+    // бамбук в углах, бонсай, камни и галька
+    [[-RX + 0.7, -RZ + 0.7], [RX - 0.7, RZ - 0.7], [-RX + 0.7, RZ - 0.7], [RX - 0.7, -RZ + 0.7]].forEach(([x, z]) => { k.box(black, 1.1, 0.3, 1.1, [x, 0.15, z]); k.box(white, 0.98, 0.02, 0.98, [x, 0.305, z]); for (let i = 0; i < 7; i++) { const bx = x + (R() - 0.5) * 0.75, bz = z + (R() - 0.5) * 0.75, hh = 2.0 + R() * 1.3, lean = (R() - 0.5) * 0.08; k.cyl(i % 2 ? bamboo : bambooD, 0.035, 0.045, hh, [bx, 0.3 + hh / 2, bz], [lean, 0, lean], 8); for (let y = 0.7; y < hh; y += 0.42) k.cyl(bambooD, 0.05, 0.05, 0.02, [bx, 0.3 + y, bz], null, 8); for (let q = 0; q < 3; q++) k.sph(bamboo, 0.24, [bx + (R() - 0.5) * 0.3, 0.3 + hh - 0.2 - q * 0.3, bz + (R() - 0.5) * 0.3], [1, 0.05, 0.2], [0, R() * 6, 0.5]); } });
+    Fr(k, 5.6, 5.4, 0.3); k.box(wood, 1.0, 0.5, 0.5, [0, 0.25, 0]); k.box(black, 0.5, 0.12, 0.3, [0, 0.56, 0]); k.cyl(std(0x4a3020), 0.04, 0.06, 0.4, [0, 0.8, 0], [0, 0, 0.35], 6); [[-0.16, 1.05], [0.1, 1.12], [-0.02, 0.98], [0.2, 0.95]].forEach(([a, b]) => k.sph(std(0x2f6a34, { roughness: 0.9 }), 0.16, [a, b, 0], [1, 0.55, 0.9]));
+    // сакура
+    Fr(k, -5.8, 5.6, 0); k.cyl(black, 0.34, 0.26, 0.5, [0, 0.25, 0], null, 12); k.cyl(std(0x3a2618), 0.06, 0.09, 1.6, [0, 1.3, 0], [0, 0, 0.12], 8); k.cyl(std(0x3a2618), 0.035, 0.05, 1.0, [0.3, 2.2, 0], [0, 0, -0.7], 6); k.cyl(std(0x3a2618), 0.03, 0.045, 0.9, [-0.34, 2.1, 0.1], [0.2, 0, 0.8], 6);
+    const pink = [0xffb7c8, 0xff9ab4, 0xffd0dc].map(c => std(c, { roughness: 0.9 })); for (let i = 0; i < 60; i++) { const a = R() * 6.283, r = R() * 0.85, y = 1.9 + R() * 0.9; k.sph(pink[i % 3], 0.09 + R() * 0.07, [Math.cos(a) * r, y, Math.sin(a) * r], [1, 0.7, 1]); }
+    k.frame = null; for (let i = 0; i < 26; i++) k.box(pink[i % 3], 0.05, 0.003, 0.04, [-5.8 + (R() - 0.5) * 2.6, 0.006, 5.6 + (R() - 0.5) * 2.4], [0, R() * 6, 0]);
+    // низкие столики с подушками по бокам
+    [[-5.6, 0.2, 0], [5.8, 0.4, 0]].forEach(([x, z, ry]) => { Fr(k, x, z, ry); k.box(black, 1.5, 0.05, 0.9, [0, 0.36, 0]); [[-0.65, -0.35], [0.65, -0.35], [-0.65, 0.35], [0.65, 0.35]].forEach(([a, b]) => k.box(black, 0.07, 0.34, 0.07, [a, 0.17, b])); [[0, -0.85], [0, 0.85], [-0.5, -0.85], [0.5, 0.85]].forEach(([a, b], i) => k.box(i % 2 ? redL : std(0x1a2a5a, { roughness: 0.9 }), 0.5, 0.08, 0.5, [a, 0.04, b], [0, R() * 0.4, 0])); k.sph(black, 0.1, [0.3, 0.46, 0], [1, 0.8, 1]); [[-0.2, 0.2], [0, -0.15], [-0.4, -0.1]].forEach(([a, b]) => k.cyl(white, 0.04, 0.03, 0.05, [a, 0.41, b], null, 10)); k.cyl(white, 0.05, 0.04, 0.2, [0.5, 0.49, 0.2], null, 10); });
+    // красные ворота-тории у входа и дорожка
+    Fr(k, 0, RZ - 0.5, 0); [-1.3, 1.3].forEach(s => k.cyl(redL, 0.1, 0.12, 2.9, [s, 1.45, 0], null, 12)); k.box(redL, 3.6, 0.16, 0.22, [0, 2.95, 0]); k.box(black, 3.9, 0.1, 0.28, [0, 3.08, 0]); k.box(redL, 3.0, 0.12, 0.16, [0, 2.5, 0]); k.box(black, 0.3, 0.5, 0.04, [0, 2.72, 0.02]);
+    k.frame = null; for (let i = 0; i < 5; i++) k.cyl(stone, 0.34, 0.36, 0.04, [(i % 2 - 0.5) * 0.35, 0.02, RZ - 0.9 - i * 0.75], null, 9);
+    // каменный фонарь и манэки-нэко на стойке
+    Fr(k, 6.6, -5.9, 0); k.cyl(stone, 0.28, 0.32, 0.12, [0, 0.06, 0], null, 6); k.cyl(stone, 0.09, 0.1, 0.7, [0, 0.47, 0], null, 8); k.box(stone, 0.44, 0.08, 0.44, [0, 0.86, 0]); k.box(basic(0xffd890), 0.26, 0.24, 0.26, [0, 1.02, 0]); [[-0.14, -0.14], [0.14, -0.14], [-0.14, 0.14], [0.14, 0.14]].forEach(([a, b]) => k.box(stone, 0.05, 0.26, 0.05, [a, 1.02, b])); k.cyl(stone, 0.04, 0.4, 0.22, [0, 1.26, 0], null, 4, null); k.sph(stone, 0.06, [0, 1.4, 0]);
+    const lanternGlow = glowSprite(grp, [6.6, 1.02, -5.9], 1.0, 0xffc060, 0.6);
+    Fr(k, 3.0, -RZ + 1.3, 0); k.sph(white, 0.11, [0, 1.17, 0.1], [1, 1.1, 0.9]); k.sph(white, 0.085, [0, 1.33, 0.1]); [-0.05, 0.05].forEach(s => k.cyl(white, 0, 0.03, 0.05, [s, 1.42, 0.1], null, 4)); k.cyl(redL, 0.06, 0.06, 0.015, [0, 1.25, 0.1], null, 10); k.cyl(gold, 0.03, 0.03, 0.01, [0, 1.2, 0.2], [PI / 2, 0, 0], 10);
+    const paw = new T.Mesh(new T.CylinderGeometry(0.022, 0.026, 0.14, 8), white); paw.geometry.translate(0, 0.07, 0); paw.position.copy(new T.Vector3(0.1, 1.27, 0.1).applyMatrix4(k.frame)); grp.add(paw);
+    k.build(grp);
+    return {
+      group: grp, table: 'office', lampPos: [0, 3.0, 0], lampDist: 16, moonPos: [0, 5, 10],
+      x1: { pos: [0, 2.4, -5.6], color: 0xff5a2a, dist: 9 }, x2: { pos: [0, 2.6, 5.4], color: 0xff7a3a, dist: 8 },
+      chair: { frame: 0x1a1210, fr: 0.4, pad: 0x8a1a1a, pr: 0.85 },
+      looks: mkLooks({ all: { ambC: 0xfff0d8, sky: 0xffe8c0, gnd: 0x2a2014, lampC: 0xffe0b0, bg: 0x140e08, x1: 0.9, x2: 0.8, paper: 0.95 }, day: { paper: 1 }, night: { bg: 0x050302, paper: 0.16, lampC: 0xff9a6a, x1: 0.8, x2: 0.6 } }),
+      update(t, dt, lk, kk) {
+        const p = shoji.color.r + (lk.paper - shoji.color.r) * kk; shoji.color.setRGB(p, p * 0.97, p * 0.9); shojiZ.color.copy(shoji.color);
+        lants.forEach((l, i) => { l.material.opacity = 0.42 + Math.sin(t / 600 + i) * 0.06; }); lanternGlow.material.opacity = 0.45 + Math.random() * 0.12;
+        paw.rotation.x = -0.5 + Math.sin(t / 380) * 0.5;
+      },
+    };
+  }
+
+  /* ===================== Локация 10: винный погреб ===================== */
+  function buildCellar() {
+    const grp = new T.Group(), k = new Kit(), R = rng(131), RX = 8.2, RZ = 7.4, H = 3.9;
+    const brickT = cv(256, 256, (g, w) => { g.fillStyle = '#3a2a22'; g.fillRect(0, 0, w, w); for (let j = 0; j < 8; j++) for (let i = -1; i < 4; i++) { const x = i * 64 + (j % 2) * 32, y = j * 32; g.fillStyle = `hsl(${12 + Math.random() * 12},${32 + Math.random() * 16}%,${20 + Math.random() * 12}%)`; g.fillRect(x + 2, y + 2, 60, 28); } grime(g, w, w, 22, 0.35); speckle(g, w, w, 3000, 0.1); });
+    const flagT = rep(cv(256, 256, (g, w) => { g.fillStyle = '#2a2622'; g.fillRect(0, 0, w, w); for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) { g.fillStyle = `hsl(30,6%,${22 + Math.random() * 12}%)`; g.fillRect(i * 64 + 2 + Math.random() * 3, j * 64 + 2 + Math.random() * 3, 58, 58); } grime(g, w, w, 16, 0.4); cracks(g, w, w, 5, 0.4); }), 6, 5.5);
+    roomShell(grp, RX, RZ, H, std(0xffffff, { map: flagT, roughness: 0.95 }), std(0xffffff, { map: rep(brickT, 7, 2), roughness: 0.92 }), std(0xffffff, { map: rep(brickT.clone(), 7, 6.5), roughness: 0.95, color: 0x8a8078 }));
+    const wood = std(0x4a2e1a, { roughness: 0.7 }), woodD = std(0x2a1a0e, { roughness: 0.75 }), iron = std(0x242628, { roughness: 0.5, metalness: 0.6 }), stone = std(0x5a544c, { roughness: 0.95 }), wax = std(0xe8dcc0, { roughness: 0.8 }), cork = std(0xb08a5a, { roughness: 0.9 }), straw = std(0xb89a52, { roughness: 1 }), cheese = std(0xe0b040, { roughness: 0.6 });
+    const glass = [0x10301a, 0x1a1208, 0x2a0a10, 0x0c2028].map(c => std(c, { roughness: 0.12, metalness: 0.1 }));
+    // сводчатые арки и колонны
+    k.frame = null;
+    [-4.1, 4.1].forEach(x => [-3.7, 3.7].forEach(z => { k.box(stone, 0.6, 2.4, 0.6, [x, 1.2, z]); k.box(stone, 0.78, 0.16, 0.78, [x, 2.48, z]); k.box(stone, 0.78, 0.2, 0.78, [x, 0.1, z]); }));
+    [-3.7, 3.7].forEach(z => { k.tor(stone, 4.1, 0.26, PI, [0, 2.5, z], null, [1, 0.34, 1]); }); [-4.1, 4.1].forEach(x => k.tor(stone, 3.7, 0.26, PI, [x, 2.5, 0], [0, PI / 2, 0], [1, 0.38, 1]));
+    [-1, 1].forEach(s => { k.tor(stone, 2.05, 0.22, PI, [s * 6.15, 2.5, -3.7], null, [1, 0.6, 1]); k.tor(stone, 2.05, 0.22, PI, [s * 6.15, 2.5, 3.7], null, [1, 0.6, 1]); });
+    // большие бочки на стеллажах вдоль дальней стены
+    const bigBarrel = (x, y, z, ry, r) => { Fr(k, x, z, ry, y); k.cyl(wood, r, r, 1.5, [0, 0, 0], [PI / 2, 0, 0], 18); k.cyl(wood, r * 1.1, r * 1.1, 0.8, [0, 0, 0], [PI / 2, 0, 0], 18); [-0.62, -0.25, 0.25, 0.62].forEach(o => k.cyl(iron, r * (1.11 - Math.abs(o) * 0.13), r * (1.11 - Math.abs(o) * 0.13), 0.05, [0, 0, o], [PI / 2, 0, 0], 18)); k.cyl(woodD, r * 0.93, r * 0.93, 0.02, [0, 0, 0.75], [PI / 2, 0, 0], 18); k.cyl(iron, 0.025, 0.035, 0.14, [0, -r * 0.55, 0.82], [PI / 2, 0, 0], 8); k.box(iron, 0.02, 0.07, 0.02, [0, -r * 0.5, 0.88]); };
+    for (let x = -6.4; x <= 6.4; x += 1.6) { bigBarrel(x, 0.75, -RZ + 0.9, 0, 0.62); k.frame = null; k.box(woodD, 0.12, 0.2, 1.5, [x - 0.4, 0.1, -RZ + 0.9]); k.box(woodD, 0.12, 0.2, 1.5, [x + 0.4, 0.1, -RZ + 0.9]); }
+    for (let x = -5.6; x <= 5.6; x += 1.6) bigBarrel(x, 1.82, -RZ + 0.9, 0, 0.56);
+    // стойки с бутылками по боковым стенам
+    const rack = (x, z, ry, w) => { Fr(k, x, z, ry); k.box(woodD, w, 2.6, 0.04, [0, 1.3, -0.2]); k.box(wood, 0.06, 2.6, 0.42, [-w / 2, 1.3, 0]); k.box(wood, 0.06, 2.6, 0.42, [w / 2, 1.3, 0]); for (let r = 0; r < 9; r++) { const y = 0.12 + r * 0.29; k.box(wood, w, 0.03, 0.4, [0, y, 0]); for (let bx = -w / 2 + 0.12; bx < w / 2 - 0.08; bx += 0.125) { if (R() < 0.14) continue; const gm = glass[Math.floor(R() * 4)]; k.cyl(gm, 0.046, 0.046, 0.3, [bx, y + 0.065, -0.02], [PI / 2, 0, 0], 8); k.cyl(gm, 0.017, 0.03, 0.1, [bx, y + 0.065, 0.17], [PI / 2, 0, 0], 6); k.cyl(R() < 0.5 ? cork : std(0x7a1a1a, { roughness: 0.5 }), 0.019, 0.019, 0.03, [bx, y + 0.065, 0.225], [PI / 2, 0, 0], 6); } } k.box(wood, w + 0.1, 0.08, 0.46, [0, 2.64, 0]); };
+    [-4.8, -2.4, 0, 2.4, 4.8].forEach(z => { rack(-RX + 0.26, z, PI / 2, 2.2); rack(RX - 0.26, z, -PI / 2, 2.2); });
+    // дегустационный стол, сыр, бокалы, ящики, солома
+    Fr(k, -5.4, 4.9, 0.4); k.box(wood, 1.8, 0.08, 0.9, [0, 0.82, 0]); [[-0.8, -0.36], [0.8, -0.36], [-0.8, 0.36], [0.8, 0.36]].forEach(([a, b]) => k.box(woodD, 0.09, 0.8, 0.09, [a, 0.4, b])); k.cyl(cheese, 0.2, 0.2, 0.1, [-0.4, 0.91, 0], null, 16); k.cyl(cheese, 0.2, 0.2, 0.1, [-0.36, 1.01, 0.02], null, 16, null); k.box(cheese, 0.16, 0.08, 0.12, [-0.05, 0.9, 0.22], [0, 0.6, 0]);
+    [0.2, 0.45, 0.7].forEach((x, i) => { k.cyl(glass[i], 0.045, 0.05, 0.26, [x, 0.99, -0.15], null, 10); k.cyl(glass[i], 0.016, 0.03, 0.1, [x, 1.17, -0.15], null, 8); });
+    const wg = std(0xffffff, { roughness: 0.05, transparent: true, opacity: 0.3 }), wine = std(0x6a0a1a, { roughness: 0.2 }); [[0.3, 0.2], [0.55, 0.25], [0.1, 0.3]].forEach(([x, z]) => { k.cyl(wg, 0.035, 0.035, 0.008, [x, 0.864, z], null, 10); k.cyl(wg, 0.005, 0.005, 0.09, [x, 0.91, z], null, 5); k.cyl(wg, 0.04, 0.025, 0.09, [x, 1.0, z], null, 10); k.cyl(wine, 0.032, 0.022, 0.04, [x, 0.985, z], null, 10); });
+    [[-0.7, 1.0], [0.6, 1.05], [0, -1.0]].forEach(([a, b]) => { k.cyl(wood, 0.2, 0.2, 0.05, [a, 0.5, b], null, 12); [0, 2.1, 4.2].forEach(q => k.cyl(woodD, 0.025, 0.025, 0.5, [a + Math.cos(q) * 0.12, 0.25, b + Math.sin(q) * 0.12], null, 6)); });
+    const crate = (x, z, s, y, ry) => { Fr(k, x, z, ry || 0, y || 0); k.box(wood, s * 1.3, s * 0.7, s, [0, s * 0.35, 0]); [0.1, 0.5].forEach(yy => { k.box(woodD, s * 1.34, 0.06, 0.03, [0, s * yy + 0.05, s / 2]); k.box(woodD, s * 1.34, 0.06, 0.03, [0, s * yy + 0.05, -s / 2]); }); for (let i = 0; i < 4; i++) { k.cyl(glass[i], 0.045, 0.045, 0.2, [-s * 0.45 + i * s * 0.3, s * 0.7 + 0.02, 0], null, 8); k.cyl(glass[i], 0.017, 0.03, 0.1, [-s * 0.45 + i * s * 0.3, s * 0.7 + 0.17, 0], null, 6); } };
+    crate(5.0, 5.6, 0.7, 0, 0.2); crate(6.1, 5.4, 0.7, 0, -0.3); crate(5.5, 5.5, 0.65, 0.49, 0.1); crate(-1.6, 6.3, 0.7, 0, 0);
+    k.frame = null; for (let i = 0; i < 40; i++) k.box(straw, 0.4, 0.006, 0.012, [5.4 + (R() - 0.5) * 2.6, 0.006, 5.2 + (R() - 0.5) * 1.8], [0, R() * 6, 0]);
+    // лестница наверх и дверь
+    Fr(k, 0, RZ - 0.9, PI); for (let i = 0; i < 7; i++) k.box(stone, 1.8, 0.2, 0.34, [0, 0.1 + i * 0.2, -0.75 + i * 0.3 - 0.9]); k.box(woodD, 1.3, 2.1, 0.1, [0, 2.45, -0.86 + 0.02]); k.box(iron, 1.3, 0.07, 0.12, [0, 2.0, -0.85]); k.box(iron, 1.3, 0.07, 0.12, [0, 3.0, -0.85]); k.tor(iron, 0.08, 0.015, 0, [0.42, 2.5, -0.78]);
+    // свечи на бочках-столиках и настенные факелы
+    const fl = [];
+    k.frame = null; [[-2.2, 5.9], [2.6, 5.8], [5.9, -0.2 + 6 - 6], [-5.9, 1.2]].forEach(([x, z]) => { k.cyl(wood, 0.32, 0.32, 0.86, [x, 0.43, z], null, 14); k.cyl(wood, 0.36, 0.36, 0.44, [x, 0.43, z], null, 14); [0.15, 0.7].forEach(y => k.cyl(iron, 0.345, 0.345, 0.04, [x, y, z], null, 14)); [[0, 0, 0.2], [0.1, 0.06, 0.13], [-0.08, 0.08, 0.1]].forEach(([a, b, hh]) => { k.cyl(wax, 0.025, 0.03, hh, [x + a, 0.86 + hh / 2, z + b], null, 8); const f = glowSprite(grp, [x + a, 0.9 + hh + 0.03, z + b], 0.2, 0xffb050, 0.9); f.userData = { candle: 1 }; fl.push(f); }); });
+    const torch = []; [[-RX + 0.3, -3.6], [-RX + 0.3, 1.2], [RX - 0.3, -1.2], [RX - 0.3, 3.6]].forEach(([x, z]) => { k.cyl(iron, 0.02, 0.02, 0.4, [x, 2.95, z], [0, 0, x < 0 ? -0.5 : 0.5], 6); k.cyl(woodD, 0.04, 0.025, 0.4, [x + (x < 0 ? 0.14 : -0.14), 3.1, z], null, 8); fireAt(grp, torch, x + (x < 0 ? 0.14 : -0.14), 3.3, z, 0.55); });
+    // паутина
+    const webT = cv(128, 128, g => { g.clearRect(0, 0, 128, 128); g.strokeStyle = 'rgba(230,230,230,.5)'; g.lineWidth = 1; for (let i = 0; i <= 6; i++) { const a = i / 6 * PI / 2; g.beginPath(); g.moveTo(0, 0); g.lineTo(Math.cos(a) * 128, Math.sin(a) * 128); g.stroke(); } for (let r = 20; r < 128; r += 20) { g.beginPath(); g.arc(0, 0, r, 0, PI / 2); g.stroke(); } });
+    const webM = basic(0xffffff, { map: webT, transparent: true, side: T.DoubleSide, depthWrite: false });
+    [[-RX + 0.02, H, -RZ + 0.02, PI / 2], [RX - 0.02, H, RZ - 0.02, -PI / 2]].forEach(([x, y, z, ry]) => { const p = new T.Mesh(new T.PlaneGeometry(1.6, 1.6), webM); p.position.set(x + (x < 0 ? 0.6 : -0.6), y - 0.8, z + (z < 0 ? 0.05 : -0.05)); p.rotation.set(0, z < 0 ? 0 : PI, x < 0 === z < 0 ? -PI / 2 : PI); grp.add(p); });
+    k.build(grp);
+    return {
+      group: grp, table: 'ruins', lampPos: [0, 3.2, 0], lampDist: 14, moonPos: [0, 4, 10],
+      x1: { pos: [-7.4, 3.0, -1.2], color: 0xff8a30, dist: 9 }, x2: { pos: [7.4, 3.0, 1.2], color: 0xff8a30, dist: 9 },
+      chair: { frame: 0x3a2414, fr: 0.75, pad: 0x4a1a20, pr: 0.9 },
+      looks: mkLooks({ all: { ambC: 0xffd8b0, sky: 0xffc890, gnd: 0x100a06, lampC: 0xffb060, bg: 0x090605, amb: 0.2, hemi: 0.26, lamp: 1.2, x1: 1.2, x2: 1.2, fog: [9, 26] }, day: { amb: 0.24, hemi: 0.3 }, night: { amb: 0.04, hemi: 0.06, bg: 0x030202, x1: 0.8, x2: 0.8, lamp: 0.1 } }),
+      flicker(t) { return 0.88 + Math.sin(t / 90) * 0.06 + Math.random() * 0.07; },
+      update(t) { fireTick(torch, t); fl.forEach(f => { const s = 1 + Math.random() * 0.18; f.scale.set(0.18 * s, 0.28 * s, 1); }); },
+    };
+  }
+
+  /* ===================== Локация 11: особняк ===================== */
+  function buildMansion() {
+    const grp = new T.Group(), k = new Kit(), R = rng(201), RX = 9.2, RZ = 8.4, H = 4.8;
+    const parquet = rep(cv(256, 256, (g, w) => { g.fillStyle = '#5a3a1e'; g.fillRect(0, 0, w, w); for (let j = 0; j < 8; j++) for (let i = 0; i < 8; i++) { const v = (i + j) % 2; g.fillStyle = `hsl(28,${40 + Math.random() * 14}%,${(v ? 20 : 26) + Math.random() * 6}%)`; g.fillRect(i * 32 + 1, j * 32 + 1, 30, 30); g.strokeStyle = 'rgba(0,0,0,.18)'; for (let q = 0; q < 3; q++) { g.beginPath(); if (v) { g.moveTo(i * 32 + 4 + q * 10, j * 32); g.lineTo(i * 32 + 4 + q * 10, j * 32 + 32); } else { g.moveTo(i * 32, j * 32 + 4 + q * 10); g.lineTo(i * 32 + 32, j * 32 + 4 + q * 10); } g.stroke(); } } }), 5, 4.6);
+    const wallT = rep(cv(256, 256, (g, w, h) => { g.fillStyle = '#1f3a2c'; g.fillRect(0, 0, w, h); g.strokeStyle = 'rgba(201,162,74,.28)'; g.lineWidth = 2; for (let i = 0; i < 4; i++) for (let j = 0; j < 3; j++) { const x = i * 64 + 32 + (j % 2) * 32, y = j * 58 + 30; g.beginPath(); g.moveTo(x, y - 22); g.bezierCurveTo(x + 22, y - 10, x + 22, y + 10, x, y + 22); g.bezierCurveTo(x - 22, y + 10, x - 22, y - 10, x, y - 22); g.stroke(); g.beginPath(); g.arc(x, y, 4, 0, 7); g.stroke(); } g.fillStyle = '#3a2012'; g.fillRect(0, h * 0.68, w, h * 0.32); g.fillStyle = '#5a3418'; g.fillRect(0, h * 0.68, w, 6); g.strokeStyle = 'rgba(0,0,0,.45)'; g.lineWidth = 3; for (let i = 0; i < 4; i++) g.strokeRect(i * 64 + 7, h * 0.73, 50, h * 0.22); }), 6, 1);
+    const ceilT = rep(cv(256, 256, (g, w) => { g.fillStyle = '#e8e0cc'; g.fillRect(0, 0, w, w); g.strokeStyle = '#b8ac90'; g.lineWidth = 8; g.strokeRect(8, 8, w - 16, w - 16); g.lineWidth = 3; g.strokeRect(30, 30, w - 60, w - 60); g.beginPath(); g.arc(w / 2, w / 2, 40, 0, 7); g.stroke(); speckle(g, w, w, 1500, 0.05); }), 4, 4);
+    roomShell(grp, RX, RZ, H, std(0xffffff, { map: parquet, roughness: 0.35 }), std(0xffffff, { map: wallT, roughness: 0.85 }), std(0xffffff, { map: ceilT, roughness: 0.9, color: 0xa8a090 }));
+    const wood = std(0x3a2012, { roughness: 0.4 }), woodD = std(0x1e0e06, { roughness: 0.45 }), gold = std(0xd0aa52, { roughness: 0.28, metalness: 0.78 }), marble = std(0xd8d2c6, { roughness: 0.3 }), black = std(0x0c0a0a, { roughness: 0.25 }), steel = std(0x9aa2aa, { roughness: 0.3, metalness: 0.85 }), velvet = std(0x6a1020, { roughness: 0.95 }), ivory = std(0xf0ead8, { roughness: 0.4 }), dark = std(0x080606, { roughness: 0.9 });
+    // мраморный камин
+    Fr(k, 0, -RZ + 0.3, 0);
+    k.box(marble, 3.2, 0.2, 0.9, [0, 0.1, 0.25]); [-1.25, 1.25].forEach(s => { k.box(marble, 0.5, 1.9, 0.6, [s, 1.05, 0.05]); k.cyl(marble, 0.16, 0.16, 1.5, [s, 1.0, 0.4], null, 12); k.box(marble, 0.44, 0.12, 0.44, [s, 1.8, 0.4]); k.box(marble, 0.44, 0.12, 0.44, [s, 0.26, 0.4]); });
+    k.box(marble, 3.4, 0.3, 0.8, [0, 2.1, 0.12]); k.box(marble, 3.7, 0.1, 0.95, [0, 2.3, 0.15]); k.box(dark, 2.0, 1.8, 0.4, [0, 1.05, -0.02]); k.box(marble, 2.6, 2.3, 0.3, [0, 3.55, -0.08]);
+    [-0.5, -0.1, 0.3, 0.6].forEach((x, i) => k.cyl(std(0x24140a, { roughness: 0.95 }), 0.08, 0.08, 1.0, [x * 0.9, 0.34 + (i % 2) * 0.1, 0.15], [0, 0.4 * (i - 1.5), PI / 2], 8)); k.box(black, 1.6, 0.06, 0.5, [0, 0.23, 0.2]);
+    [-1.3, 1.3].forEach(s => { k.cyl(gold, 0.06, 0.09, 0.06, [s, 2.38, 0.3], null, 10); k.cyl(gold, 0.02, 0.02, 0.4, [s, 2.6, 0.3], null, 6); [-0.14, 0, 0.14].forEach(o => k.cyl(ivory, 0.016, 0.016, 0.16, [s + o, 2.86, 0.3], null, 6)); k.box(gold, 0.34, 0.02, 0.03, [s, 2.78, 0.3]); });
+    k.box(woodD, 0.44, 0.5, 0.18, [0, 2.6, 0.3]); k.cyl(ivory, 0.15, 0.15, 0.02, [0, 2.66, 0.4], [PI / 2, 0, 0], 20);
+    const fires = []; fireAt(grp, fires, 0, 0.5, -RZ + 0.5, 2.0);
+    const cand = []; [-1.3, 1.3].forEach(s => [-0.14, 0, 0.14].forEach(o => { const f = glowSprite(grp, [s + o, 2.99, -RZ + 0.6], 0.2, 0xffb050, 0.9); cand.push(f); }));
+    framed(grp, k, paintingT(77), gold, 1.5, 1.8, [0, 3.65, -RZ + 0.39], 0);
+    // портреты предков
+    [[-5.6, -RZ + 0.03, 0, 41], [5.6, -RZ + 0.03, 0, 42], [-RX + 0.03, -4.4, PI / 2, 43], [-RX + 0.03, 0, PI / 2, 44], [-RX + 0.03, 4.4, PI / 2, 45], [RX - 0.03, 4.6, -PI / 2, 46], [-5.2, RZ - 0.03, PI, 47], [5.2, RZ - 0.03, PI, 48]].forEach(([x, z, ry, sd]) => framed(grp, k, paintingT(sd), gold, 1.0, 1.3, [x, 2.75, z], ry));
+    // высокие окна с тяжёлыми шторами (правая стена)
+    const rainT = [0, 1].map(n => cv(128, 256, (g, w, h) => { const gr = g.createLinearGradient(0, 0, 0, h); if (n) { gr.addColorStop(0, '#080c1c'); gr.addColorStop(1, '#141c30'); } else { gr.addColorStop(0, '#8a98a8'); gr.addColorStop(1, '#c0c8cc'); } g.fillStyle = gr; g.fillRect(0, 0, w, h); g.fillStyle = n ? '#04060c' : '#4a5a52'; for (let i = 0; i < 5; i++) { g.beginPath(); g.ellipse(Math.random() * w, h - 10, 30, 50 + Math.random() * 60, 0, 0, 7); g.fill(); } g.strokeStyle = n ? 'rgba(160,190,255,.35)' : 'rgba(255,255,255,.4)'; g.lineWidth = 1; for (let i = 0; i < 70; i++) { const x = Math.random() * w, y = Math.random() * h; g.beginPath(); g.moveTo(x, y); g.lineTo(x - 3, y + 14); g.stroke(); } g.strokeStyle = '#1a0e08'; g.lineWidth = 6; g.strokeRect(0, 0, w, h); g.beginPath(); g.moveTo(w / 2, 0); g.lineTo(w / 2, h); for (let j = 1; j < 4; j++) { g.moveTo(0, j * h / 4); g.lineTo(w, j * h / 4); } g.stroke(); }));
+    const wins = [];
+    [-3.6, 0.6].forEach(z => { const m = basic(0xffffff, { map: rainT[1] }); plane(grp, m, 1.5, 3.0, [RX - 0.03, 2.3, z], [0, -PI / 2, 0]); wins.push(m); Fr(k, RX - 0.12, z, -PI / 2); [-1, 1].forEach(s => { for (let i = 0; i < 5; i++) k.cyl(velvet, 0.09, 0.11, 3.5, [s * (0.85 + i * 0.13), 2.1, 0.04 + (i % 2) * 0.05], null, 8); k.tor(gold, 0.16, 0.02, 0, [s * 1.05, 1.5, 0.12], [PI / 2, 0, 0], [1, 1, 3]); }); k.cyl(gold, 0.03, 0.03, 3.4, [0, 3.95, 0.1], [0, 0, PI / 2], 8); k.box(velvet, 3.3, 0.45, 0.16, [0, 3.85, 0.12]); });
+    // рояль
+    Fr(k, -5.6, 4.6, 0.7);
+    k.box(black, 1.5, 0.3, 1.0, [0, 0.95, 0]); k.cyl(black, 0.75, 0.75, 0.3, [0.1, 0.95, -0.95], null, 20, [1, 1, 1.25]); k.box(black, 1.5, 0.3, 0.9, [0, 0.95, -0.6]);
+    k.box(ivory, 1.3, 0.03, 0.16, [0, 0.98, 0.56]); for (let i = 0; i < 20; i++) k.box(black, 0.025, 0.02, 0.1, [-0.6 + i * 0.063 + (i % 7 === 2 || i % 7 === 6 ? 0.03 : 0), 1.0, 0.53]);
+    k.box(black, 1.5, 0.03, 1.9, [-0.05, 1.5, -0.55], [0, 0, 0.42]); k.cyl(black, 0.015, 0.015, 0.75, [0.55, 1.35, -0.4], [0, 0, -0.2], 6); k.box(black, 0.6, 0.3, 0.02, [0, 1.25, 0.32], [-0.2, 0, 0]);
+    [[-0.65, 0.4], [0.65, 0.4], [0.1, -1.6]].forEach(([a, b]) => { k.cyl(black, 0.06, 0.04, 0.8, [a, 0.4, b], null, 10); k.sph(gold, 0.04, [a, 0.04, b]); });
+    k.box(velvet, 0.9, 0.1, 0.4, [0, 0.55, 1.1]); [[-0.38, 0.95], [0.38, 0.95], [-0.38, 1.25], [0.38, 1.25]].forEach(([a, b]) => k.cyl(black, 0.03, 0.025, 0.5, [a, 0.25, b], null, 8));
+    // рыцарские доспехи
+    const armor = (x, z, ry) => { Fr(k, x, z, ry); k.cyl(woodD, 0.4, 0.45, 0.16, [0, 0.08, 0], null, 8); [-0.13, 0.13].forEach(s => { k.cyl(steel, 0.09, 0.07, 0.8, [s, 0.58, 0], null, 10); k.box(steel, 0.13, 0.08, 0.26, [s, 0.2, 0.05]); k.sph(steel, 0.09, [s, 0.62, 0.02]); k.cyl(steel, 0.07, 0.06, 0.6, [s * 2.4, 1.25, 0], [0, 0, s * 0.25], 10); k.sph(steel, 0.12, [s * 1.9, 1.56, 0]); k.sph(steel, 0.07, [s * 2.7, 0.92, 0]); }); k.cyl(steel, 0.24, 0.19, 0.62, [0, 1.3, 0], null, 12); k.cyl(steel, 0.2, 0.25, 0.2, [0, 0.95, 0], null, 12); k.sph(steel, 0.16, [0, 1.82, 0], [1, 1.15, 1.05]); k.box(dark, 0.2, 0.025, 0.04, [0, 1.84, 0.15]); k.cyl(std(0xa01828, { roughness: 0.8 }), 0.02, 0.06, 0.3, [0, 2.1, -0.05], [-0.4, 0, 0], 6); k.cyl(steel, 0.016, 0.016, 2.2, [0.42, 1.2, 0.12], null, 6); k.cyl(steel, 0, 0.05, 0.25, [0.42, 2.4, 0.12], null, 4); };
+    armor(-RX + 0.6, -6.6, PI / 2 - 0.5); armor(RX - 0.6, -6.6 + 13.2 - 0.4, -PI / 2 - 0.6); armor(2.6, RZ - 0.55, PI); armor(-2.6, RZ - 0.55, PI);
+    // диван, кресла, ковёр, столик с графином
+    k.frame = null; const rugT = cv(256, 256, g => { g.fillStyle = '#4a0f18'; g.fillRect(0, 0, 256, 256); g.strokeStyle = '#c9a24a'; g.lineWidth = 5; g.strokeRect(12, 12, 232, 232); g.strokeRect(26, 26, 204, 204); g.fillStyle = '#16304a'; g.beginPath(); g.ellipse(128, 128, 70, 70, 0, 0, 7); g.fill(); g.strokeStyle = '#c9a24a'; g.lineWidth = 3; for (let i = 0; i < 8; i++) { g.beginPath(); g.ellipse(128, 128, 62, 20, i * PI / 8, 0, 7); g.stroke(); } });
+    plane(grp, std(0xffffff, { map: rugT, roughness: 1 }), 5.2, 3.4, [0, 0.012, -RZ + 2.9], [-PI / 2, 0, 0]);
+    Fr(k, 5.6, -3.0 + 8.2 - 0.2, -2.2); k.box(velvet, 2.2, 0.3, 0.85, [0, 0.4, 0]); k.box(velvet, 2.2, 0.75, 0.2, [0, 0.85, -0.36], [-0.14, 0, 0]); [-1.12, 1.12].forEach(s => { k.box(velvet, 0.2, 0.42, 0.85, [s, 0.66, 0]); k.cyl(velvet, 0.11, 0.11, 0.85, [s, 0.88, 0], [PI / 2, 0, 0], 10); }); [[-1, -0.35], [1, -0.35], [-1, 0.35], [1, 0.35]].forEach(([a, b]) => k.cyl(gold, 0.04, 0.03, 0.25, [a, 0.125, b], null, 8)); [-0.6, 0.6].forEach(s => k.box(std(0xc9a24a, { roughness: 0.9 }), 0.42, 0.42, 0.14, [s, 0.72, -0.2], [-0.3, s * 0.2, 0]));
+    Fr(k, 4.5, 4.0, 0); k.cyl(woodD, 0.5, 0.5, 0.04, [0, 0.52, 0], null, 20); k.cyl(gold, 0.04, 0.2, 0.5, [0, 0.26, 0], null, 10); const cr = std(0xd8e8f0, { roughness: 0.05, transparent: true, opacity: 0.45 }); k.cyl(cr, 0.07, 0.09, 0.2, [0, 0.64, 0], null, 10); k.cyl(cr, 0.025, 0.04, 0.1, [0, 0.79, 0], null, 8); k.sph(cr, 0.035, [0, 0.87, 0]); k.cyl(std(0xa0601a, { roughness: 0.2 }), 0.06, 0.08, 0.1, [0, 0.6, 0], null, 10); [[0.2, 0.1], [-0.15, 0.2]].forEach(([a, b]) => k.cyl(cr, 0.04, 0.035, 0.09, [a, 0.585, b], null, 10));
+    // напольные часы, глобус-бар, оленьи рога над дверью
+    Fr(k, -RX + 0.35, 2.2, PI / 2); k.box(woodD, 0.6, 2.6, 0.4, [0, 1.3, 0]); k.box(wood, 0.72, 0.14, 0.48, [0, 2.67, 0]); k.box(dark, 0.4, 1.1, 0.02, [0, 0.95, 0.205]); k.cyl(ivory, 0.21, 0.21, 0.02, [0, 2.18, 0.21], [PI / 2, 0, 0], 20); k.cyl(gold, 0.08, 0.08, 0.02, [0, 0.7, 0.2], [PI / 2, 0, 0], 12);
+    const pend = new T.Mesh(new T.BoxGeometry(0.015, 0.75, 0.015), gold); pend.geometry.translate(0, -0.375, 0); pend.position.set(-RX + 0.56, 1.6, 2.2); grp.add(pend);
+    Fr(k, 0, RZ - 0.04, PI); [-0.7, 0.7].forEach(x => { k.box(wood, 1.36, 3.0, 0.08, [x, 1.5, 0]); k.box(woodD, 1.0, 1.1, 0.03, [x, 2.2, 0.045]); k.box(woodD, 1.0, 1.1, 0.03, [x, 0.8, 0.045]); k.sph(gold, 0.05, [x - Math.sign(x) * 0.56, 1.4, 0.08]); }); k.box(wood, 3.1, 0.2, 0.14, [0, 3.1, 0]);
+    [-1, 1].forEach(s => { k.cyl(ivory, 0.03, 0.045, 0.7, [s * 0.35, 3.75, 0.1], [0, 0, -s * 0.8], 6); k.cyl(ivory, 0.02, 0.03, 0.4, [s * 0.62, 4.05, 0.1], [0, 0, -s * 0.2], 6); k.cyl(ivory, 0.02, 0.03, 0.35, [s * 0.42, 3.98, 0.1], [0, 0, s * 0.3], 6); }); k.box(woodD, 0.4, 0.5, 0.06, [0, 3.55, 0.04]);
+    // люстра
+    const bulbs = []; k.frame = null; chandelier(grp, k, gold, H - 1.25, 1.0, 12, bulbs); k.tor(gold, 0.5, 0.02, 0, [0, H - 1.6, 0], [PI / 2, 0, 0]); for (let i = 0; i < 12; i++) { const a = i / 12 * 6.283; k.sph(std(0xe8f4ff, { roughness: 0.05, transparent: true, opacity: 0.7 }), 0.04, [Math.sin(a) * 1.0, H - 1.45, Math.cos(a) * 1.0], [1, 1.8, 1]); }
+    k.build(grp);
+    return {
+      group: grp, table: 'club', lampPos: [0, 3.6, 0], lampDist: 18, moonPos: [12, 5, -2],
+      x1: { pos: [0, 1.0, -RZ + 1.4], color: 0xff7a2a, dist: 11 }, x2: { pos: [RX - 1.2, 2.4, -1.5], color: 0x8aa8ff, dist: 8 },
+      chair: { frame: 0x2a1408, fr: 0.3, pad: 0x6a1020, pr: 0.9 },
+      looks: mkLooks({ all: { ambC: 0xffe6cc, sky: 0xffe0b8, gnd: 0x1a1008, lampC: 0xffd8a8, bg: 0x0c0806, x1: 1.6, x2: 0.3, rain: 1 }, day: { rain: 0, x2: 0.6 }, night: { bg: 0x030203, x1: 1.2, x2: 0.5, lampC: 0xffa070 } }),
+      flicker(t) { return 0.93 + Math.sin(t / 120) * 0.04 + Math.random() * 0.04; },
+      update(t, dt, lk, kk) {
+        fireTick(fires, t); cand.forEach(f => { const s = 1 + Math.random() * 0.15; f.scale.set(0.18 * s, 0.28 * s, 1); });
+        bulbs.forEach(b => { b.material.opacity += (lk.lit * 0.9 - b.material.opacity) * kk; }); pend.rotation.z = Math.sin(t / 520) * 0.2;
+        wins.forEach(m => { const mp = rainT[lk.rain ? 1 : 0]; if (m.map !== mp) { m.map = mp; m.needsUpdate = true; } if (lk.rain && Math.random() < 0.004) m.color.setScalar(3); else m.color.lerp(TMPW, 0.2); });
+      },
+    };
+  }
+  const TMPW = { r: 1, g: 1, b: 1 };
+
+  /* ===================== Локация 12: крыша небоскрёба ===================== */
+  function buildRoof() {
+    const grp = new T.Group(), k = new Kit(), R = rng(303), RX = 9.6, RZ = 9.0;
+    const roofT = rep(cv(256, 256, (g, w) => { g.fillStyle = '#2e3034'; g.fillRect(0, 0, w, w); speckle(g, w, w, 14000, 0.16); grime(g, w, w, 14, 0.4); g.strokeStyle = 'rgba(0,0,0,.4)'; g.lineWidth = 3; g.strokeRect(0, 0, w, w); }), 6, 6);
+    plane(grp, std(0xffffff, { map: roofT, roughness: 0.95 }), RX * 2, RZ * 2, [0, 0, 0], [-PI / 2, 0, 0]);
+    const conc = std(0x4a4c50, { roughness: 0.9 }), metal = std(0x6a7076, { roughness: 0.45, metalness: 0.6 }), dark = std(0x16181a, { roughness: 0.6 }), rust = std(0x6a3a22, { roughness: 0.8, metalness: 0.3 }), wood = std(0x4a3220, { roughness: 0.8 }), white = std(0xd8d8d4, { roughness: 0.7 }), pipe = std(0x8a8e92, { roughness: 0.35, metalness: 0.7 });
+    // небо и панорама ночного города
+    const skyM = basic(0xffffff, { map: skyTex(true), side: T.BackSide, fog: false }); const sky = new T.Mesh(new T.SphereGeometry(52, 32, 16), skyM); grp.add(sky);
+    const cityT = n => cv(2048, 256, (g, w, h) => { g.clearRect(0, 0, w, h); const r = rng(n ? 5 : 5); for (let layer = 0; layer < 3; layer++) { let x = 0; while (x < w) { const bw = 18 + r() * 46, bh = 40 + r() * (90 + layer * 50) * (0.5 + 0.5 * Math.sin(x / 190 + layer) ** 2); g.fillStyle = n ? ['#0a1020', '#0c1426', '#070b16'][layer] : ['#8a94a2', '#727c8a', '#5a646e'][layer]; g.fillRect(x, h - bh, bw, bh); if (r() < 0.25) g.fillRect(x + bw / 2 - 1.5, h - bh - 14 - r() * 20, 3, 34); for (let y = h - bh + 5; y < h - 4; y += 7) for (let xx = x + 3; xx < x + bw - 4; xx += 6) { if (r() < (n ? 0.42 : 0.2)) { g.fillStyle = n ? (r() < 0.8 ? `rgba(255,${200 + r() * 40},${120 + r() * 60},${0.5 + r() * 0.5})` : 'rgba(150,210,255,.85)') : 'rgba(210,225,240,.5)'; g.fillRect(xx, y, 3, 4); } } x += bw + r() * 6; } } });
+    const cityN = rep(cityT(1), 1, 1), cityD = rep(cityT(0), 1, 1);
+    const cityM = basic(0xffffff, { map: cityN, transparent: true, side: T.BackSide, fog: false, depthWrite: false }); const city = new T.Mesh(new T.CylinderGeometry(44, 44, 15, 48, 1, true), cityM); city.position.y = -1.5; grp.add(city);
+    const glowLow = basic(0xff9a50, { transparent: true, opacity: 0.2, side: T.BackSide, fog: false, depthWrite: false }); const haze = new T.Mesh(new T.CylinderGeometry(46, 46, 9, 32, 1, true), glowLow); haze.position.y = -3; grp.add(haze);
+    // парапет с перилами
+    k.frame = null;
+    [[0, -RZ, RX * 2 + 0.5, 0.5], [0, RZ, RX * 2 + 0.5, 0.5]].forEach(([x, z, w, d]) => { k.box(conc, w, 0.7, d, [x, 0.35, z]); k.box(metal, w, 0.05, d + 0.1, [x, 0.72, z]); k.cyl(pipe, 0.03, 0.03, w, [x, 1.15, z], [0, 0, PI / 2], 8); for (let px = -RX; px <= RX; px += 1.6) k.cyl(pipe, 0.025, 0.025, 0.45, [px, 0.93, z], null, 6); });
+    [[-RX, 0], [RX, 0]].forEach(([x, z]) => { k.box(conc, 0.5, 0.7, RZ * 2, [x, 0.35, z]); k.box(metal, 0.6, 0.05, RZ * 2, [x, 0.72, z]); k.cyl(pipe, 0.03, 0.03, RZ * 2, [x, 1.15, z], [PI / 2, 0, 0], 8); for (let pz = -RZ; pz <= RZ; pz += 1.6) k.cyl(pipe, 0.025, 0.025, 0.45, [x, 0.93, pz], null, 6); });
+    // водонапорная башня
+    Fr(k, -6.4, -6.0, 0); [[-0.8, -0.8], [0.8, -0.8], [-0.8, 0.8], [0.8, 0.8]].forEach(([a, b]) => { k.cyl(rust, 0.05, 0.05, 2.4, [a, 1.2, b], null, 6); }); [0.8, 1.7].forEach(y => { k.box(rust, 1.7, 0.05, 0.05, [0, y, -0.8]); k.box(rust, 1.7, 0.05, 0.05, [0, y, 0.8]); k.box(rust, 0.05, 0.05, 1.7, [-0.8, y, 0]); k.box(rust, 0.05, 0.05, 1.7, [0.8, y, 0]); });
+    k.cyl(wood, 1.15, 1.15, 2.0, [0, 3.4, 0], null, 18); [2.6, 3.4, 4.2].forEach(y => k.cyl(rust, 1.17, 1.17, 0.06, [0, y, 0], null, 18)); k.cyl(rust, 0.1, 1.3, 0.8, [0, 4.8, 0], null, 18); k.cyl(rust, 0.03, 0.03, 2.5, [1.1, 1.3, 0.3], null, 6);
+    // кондиционеры с вентиляторами, трубы, вентшахты
+    const fans = [];
+    [[5.8, -6.4, 0.2], [7.2, -4.0, -0.3], [-7.0, 3.6, 1.5]].forEach(([x, z, ry]) => { Fr(k, x, z, ry); k.box(white, 1.5, 0.95, 1.1, [0, 0.55, 0]); k.box(dark, 1.5, 0.08, 1.1, [0, 0.06, 0]); for (let i = 0; i < 9; i++) k.box(dark, 0.02, 0.7, 0.9, [-0.6 + i * 0.15, 0.55, 0.11]); k.tor(metal, 0.4, 0.03, 0, [0, 1.04, 0], [PI / 2, 0, 0]); const f = new T.Group(); f.position.copy(new T.Vector3(0, 1.04, 0).applyMatrix4(k.frame)); const kk = new Kit(); for (let i = 0; i < 4; i++) kk.box(dark, 0.72, 0.01, 0.14, [0, 0, 0], [0.3, i * PI / 4, 0], 'YXZ'); kk.build(f); grp.add(f); fans.push(f); });
+    k.frame = null; k.cyl(pipe, 0.11, 0.11, 7.5, [3.6, 0.2, -7.6], [0, 0, PI / 2], 10); k.cyl(pipe, 0.11, 0.11, 6, [7.6, 0.2, 2.2], [PI / 2, 0, 0], 10); [[0.4, -7.6], [6.4, -7.6]].forEach(([x, z]) => k.box(dark, 0.1, 0.3, 0.3, [x, 0.15, z]));
+    const steamAt = [];
+    [[-3.2, -7.0], [6.0, 6.4]].forEach(([x, z]) => { k.cyl(metal, 0.28, 0.32, 1.1, [x, 0.55, z], null, 14); k.cyl(metal, 0.4, 0.3, 0.16, [x, 1.2, z], null, 14); for (let i = 0; i < 3; i++) { const s = glowSprite(grp, [x, 1.5 + i * 0.5, z], 0.9, 0xc8d0e0, 0.16); s.material.blending = T.NormalBlending; s.userData = { ph: i / 3, x, z }; steamAt.push(s); } });
+    // выход на крышу (надстройка с дверью и лампой)
+    Fr(k, 6.6, 6.2 - 13.0 + 13.0, PI + 0.0); k.frame = null; Fr(k, -5.6, 6.6, PI);
+    k.box(conc, 2.6, 2.6, 2.2, [0, 1.3, 0]); k.box(dark, 2.8, 0.12, 2.4, [0, 2.66, 0]); k.box(rust, 1.0, 2.0, 0.06, [0, 1.0, 1.11]); k.sph(metal, 0.04, [0.36, 1.0, 1.16]);
+    const exitM = basic(0xffffff, { map: label('ВЫХОД', 256, 96, { bg: '#0a5a2a', font: '900 52px Arial', color: '#d8ffe4', glow: '#4aff8a', blur: 10 }) }); plane(grp, exitM, 0.7, 0.26, new T.Vector3(0, 2.25, 1.12).applyMatrix4(k.frame).toArray(), [0, PI, 0]);
+    k.box(dark, 0.2, 0.1, 0.2, [0.9, 2.3, 1.15]); const doorLamp = glowSprite(grp, new T.Vector3(0.9, 2.22, 1.22).applyMatrix4(k.frame).toArray(), 0.9, 0xfff0c0, 0.8);
+    // антенна с красным маячком и спутниковая тарелка
+    Fr(k, 7.4, 6.8, 0); k.cyl(metal, 0.04, 0.07, 7, [0, 3.5, 0], null, 8); [2, 3.6, 5.2].forEach(y => { k.box(metal, 1.2 - y * 0.12, 0.03, 0.03, [0, y, 0]); k.box(metal, 0.03, 0.03, 1.2 - y * 0.12, [0, y + 0.3, 0]); }); [[1.2, 0], [-1.2, 0], [0, 1.2]].forEach(([a, b]) => k.cyl(dark, 0.008, 0.008, 5.2, [a / 2, 2.5, b / 2], [b ? 0.235 : 0, 0, a ? -a * 0.196 : 0], 4));
+    const beacon = glowSprite(grp, [7.4, 7.05, 6.8], 0.9, 0xff2020, 1);
+    Fr(k, 2.6, 7.4, 2.6); k.cyl(metal, 0.04, 0.04, 0.9, [0, 0.45, 0], null, 8); k.part(white, 0.6, 0, PI * 2, 0, PI * 0.32, [0, 1.0, 0.1], null, [-1.1, 0, 0]); k.cyl(dark, 0.012, 0.012, 0.5, [0, 1.2, 0.32], [1.0, 0, 0], 5);
+    // вертолётная площадка под столом
+    const heliT = cv(512, 512, (g, w) => { g.clearRect(0, 0, w, w); g.strokeStyle = 'rgba(240,210,60,.85)'; g.lineWidth = 16; g.beginPath(); g.arc(256, 256, 236, 0, 7); g.stroke(); g.strokeStyle = 'rgba(235,235,235,.8)'; g.lineWidth = 10; g.beginPath(); g.arc(256, 256, 200, 0, 7); g.stroke(); g.font = '900 250px Arial'; g.fillStyle = 'rgba(235,235,235,.8)'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('H', 256, 270); });
+    plane(grp, std(0xffffff, { map: heliT, transparent: true, roughness: 0.9, depthWrite: false }), 12.5, 12.5, [0, 0.01, 0], [-PI / 2, 0, 0]);
+    const padLights = []; for (let i = 0; i < 12; i++) { const a = i / 12 * 6.283; k.frame = null; k.cyl(dark, 0.06, 0.08, 0.06, [Math.sin(a) * 6.0, 0.03, Math.cos(a) * 6.0], null, 8); padLights.push(glowSprite(grp, [Math.sin(a) * 6.0, 0.12, Math.cos(a) * 6.0], 0.4, i % 2 ? 0x40ff80 : 0xffd040, 0.9)); }
+    // неоновый рекламный щит на опорах
+    Fr(k, 0, -RZ + 0.1, 0); [-2.6, 2.6].forEach(s => { k.cyl(metal, 0.06, 0.06, 4.2, [s, 2.1, 0], null, 8); k.cyl(metal, 0.04, 0.04, 2.6, [s, 1.4, 0.7], [0.55, 0, 0], 6); }); k.box(dark, 6.2, 2.2, 0.14, [0, 3.5, 0]);
+    const bill = basic(0xffffff, { map: cv(1024, 360, (g, w, h) => { g.fillStyle = '#0a0612'; g.fillRect(0, 0, w, h); g.textAlign = 'center'; g.textBaseline = 'middle'; g.shadowColor = '#ff2a6a'; g.shadowBlur = 34; g.font = '900 150px Georgia'; g.fillStyle = '#ffd0e0'; g.fillText('МАФИЯ', w / 2, 130); g.shadowColor = '#1ac8ff'; g.shadowBlur = 24; g.font = '700 58px Arial'; g.fillStyle = '#c8f4ff'; g.fillText('город засыпает…', w / 2, 270); g.shadowBlur = 0; g.strokeStyle = '#ffb030'; g.lineWidth = 8; g.strokeRect(14, 14, w - 28, h - 28); }) });
+    plane(grp, bill, 6.0, 2.1, [0, 3.5, -RZ + 0.18], null);
+    // гирлянда лампочек, ящики, шезлонг, бочка с костром
+    k.frame = null; const garl = []; for (let i = 0; i <= 20; i++) { const t = i / 20, x = -5.6 + t * 13.0, z = 6.6 - t * 13.0 + 0, y = 3.0 - Math.sin(t * PI) * 0.7 + 0.0; if (i % 1 === 0) { k.sph(basic([0xffd890, 0xff8a6a, 0x9ad8ff, 0xa8ff9a][i % 4]), 0.045, [x, y, z]); garl.push(glowSprite(grp, [x, y, z], 0.3, [0xffd890, 0xff8a6a, 0x9ad8ff, 0xa8ff9a][i % 4], 0.8)); } }
+    k.cyl(metal, 0.03, 0.03, 3.1, [7.4, 1.55, -6.4], null, 6);
+    [[-7.6, -2.2, 0.8, 0], [-7.7, -1.2, 0.6, 0.4], [-7.5, -1.9, 0.5, 0.2]].forEach(([x, z, s, ry], i) => { Fr(k, x, z, ry, i === 2 ? 0.8 : 0); k.box(wood, s, s, s, [0, s / 2, 0]); k.box(dark, s + 0.03, 0.06, s + 0.03, [0, s * 0.3, 0]); });
+    Fr(k, 3.4, 6.9, 2.4); k.cyl(rust, 0.36, 0.33, 0.9, [0, 0.45, 0], null, 14); [0.2, 0.7].forEach(y => k.cyl(dark, 0.37, 0.37, 0.04, [0, y, 0], null, 14));
+    const fires = []; fireAt(grp, fires, 3.4, 0.9, 6.9, 1.0);
+    Fr(k, -2.4, 7.2, 2.9); k.box(wood, 0.7, 0.06, 1.5, [0, 0.36, 0]); k.box(wood, 0.7, 0.06, 0.8, [0, 0.62, -0.95], [0.85, 0, 0]); [[-0.3, -0.6], [0.3, -0.6], [-0.3, 0.6], [0.3, 0.6]].forEach(([a, b]) => k.box(wood, 0.05, 0.36, 0.05, [a, 0.18, b]));
+    k.build(grp);
+    return {
+      group: grp, table: 'prison', lampPos: [0, 3.4, 0], lampDist: 17, moonPos: [8, 9, -6],
+      x1: { pos: [0, 3.2, -RZ + 1.6], color: 0xff3a7a, dist: 12 }, x2: { pos: [3.4, 1.4, 6.9], color: 0xff8a30, dist: 8 },
+      chair: { frame: 0x3a3e42, fm: 0.5, fr: 0.45, pad: 0x1c2026, pr: 0.6 },
+      looks: mkLooks({ all: { ambC: 0xc8d4ff, sky: 0x8aa0e0, gnd: 0x141418, lampC: 0xfff0d0, bg: 0x070a16, fog: [40, 160], x1: 1.3, x2: 1.1, moon: 0.45, moonC: 0x9ab0ff, dayk: 0 }, day: { ambC: 0xe8f0ff, sky: 0xc8d8f0, amb: 0.5, hemi: 0.6, bg: 0x8a9ab0, moon: 0.9, moonC: 0xfff4e0, dayk: 1, lamp: 0.6, x1: 0.5, lit: 0.3 }, night: { bg: 0x03040a, moon: 0.6, lamp: 0.12, amb: 0.07, hemi: 0.1, lit: 1 } }),
+      update(t, dt, lk, kk) {
+        fans.forEach((f, i) => { f.rotation.y += dt * (5 + i * 2); }); fireTick(fires, t);
+        beacon.material.opacity = Math.sin(t / 420) > 0.6 ? 1 : 0.08; doorLamp.material.opacity = 0.55 + Math.random() * 0.08;
+        steamAt.forEach(s => { const u = s.userData, p = (t / 4200 + u.ph) % 1; s.position.set(u.x + Math.sin(p * 5) * 0.2, 1.4 + p * 2.2, u.z); s.scale.setScalar(0.7 + p * 1.6); s.material.opacity = 0.2 * (1 - p); });
+        const d = lk.dayk; const sm2 = d ? skyTex(false) : skyTex(true); if (skyM.map !== sm2) { skyM.map = sm2; skyM.needsUpdate = true; } const cm = d ? cityD : cityN; if (cityM.map !== cm) { cityM.map = cm; cityM.needsUpdate = true; }
+        glowLow.opacity += ((d ? 0 : 0.2) - glowLow.opacity) * kk; bill.color.setScalar((d ? 0.6 : 1) * (Math.random() < 0.012 ? 0.5 : 1));
+        garl.forEach((g2, i) => { g2.material.opacity = (d ? 0.25 : 0.85) * (0.75 + 0.25 * Math.sin(t / 300 + i)); }); padLights.forEach((p, i) => { p.material.opacity = (Math.floor(t / 500) + i) % 3 === 0 ? 1 : 0.35; });
+      },
+    };
+  }
+
+  /* ===================== доп. детали старых локаций ===================== */
+  function extraOffice(res) {
+    const grp = res.group, k = new Kit(), X = 8.1;
+    const gray = std(0x6a7078, { roughness: 0.5, metalness: 0.4 }), dark = std(0x15181c, { roughness: 0.5 }), white = std(0xd8dcde, { roughness: 0.6 }), blue = std(0x5aa0d8, { roughness: 0.1, transparent: true, opacity: 0.55 }), green = std(0x2a6a34, { roughness: 0.8 }), pot = std(0x5a3a28, { roughness: 0.9 }), wood = std(0x4a3626, { roughness: 0.6 }), paper = std(0xe8e4d8, { roughness: 0.9 }), red = std(0xa02020, { roughness: 0.5 });
+    // шкафы-картотеки вдоль левой стены
+    [-5.2, -4.3, -3.4].forEach((z, i) => { Fr(k, -X, z, PI / 2); k.box(gray, 0.8, 1.5 + (i === 1 ? 0.4 : 0), 0.6, [0, 0.75 + (i === 1 ? 0.2 : 0), 0]); for (let j = 0; j < 4; j++) { k.box(dark, 0.72, 0.02, 0.02, [0, 0.2 + j * 0.37, 0.31]); k.box(white, 0.2, 0.04, 0.03, [0, 0.36 + j * 0.37, 0.31]); } if (i !== 1) { k.box(paper, 0.5, 0.2, 0.36, [0, 1.6, 0]); k.box(wood, 0.4, 0.28, 0.3, [0.1, 1.84, 0], [0, 0.3, 0]); } });
+    // кулер
+    Fr(k, -X, -1.6, PI / 2); k.box(white, 0.42, 1.05, 0.42, [0, 0.52, 0]); k.cyl(blue, 0.17, 0.17, 0.42, [0, 1.3, 0], null, 14); k.sph(blue, 0.17, [0, 1.51, 0], [1, 0.5, 1]); k.box(dark, 0.3, 0.2, 0.03, [0, 0.8, 0.21]); k.box(red, 0.05, 0.05, 0.05, [-0.07, 0.86, 0.23]); k.box(blue, 0.05, 0.05, 0.05, [0.07, 0.86, 0.23]);
+    // копир
+    Fr(k, -X + 0.1, 1.2, PI / 2); k.box(white, 1.0, 0.9, 0.7, [0, 0.45, 0]); k.box(gray, 1.04, 0.1, 0.74, [0, 0.95, 0]); k.box(dark, 0.9, 0.05, 0.5, [0, 1.02, 0], [0.08, 0, 0]); k.box(white, 0.6, 0.03, 0.34, [0.75, 0.6, 0]); k.box(paper, 0.3, 0.02, 0.21, [0.75, 0.63, 0]); k.box(dark, 0.3, 0.1, 0.02, [-0.25, 0.8, 0.36]);
+    const led = glowSprite(grp, [-X + 0.47, 0.8, 1.45], 0.14, 0x40ff60, 0.9);
+    // доска с планом и пробковая доска
+    const wb = cv(512, 300, (g, w, h) => { g.fillStyle = '#eef0ee'; g.fillRect(0, 0, w, h); g.strokeStyle = '#1a3a8a'; g.lineWidth = 3; g.font = 'bold 30px Arial'; g.fillStyle = '#a01818'; g.fillText('КТО МАФИЯ?', 20, 40); [[90, 120], [250, 90], [410, 130], [170, 220], [340, 230]].forEach(([x, y], i, a) => { g.strokeRect(x - 34, y - 24, 68, 48); g.fillStyle = '#333'; g.font = '32px Arial'; g.fillText('?', x - 8, y + 11); if (i) { g.beginPath(); g.moveTo(a[i - 1][0], a[i - 1][1]); g.lineTo(x, y); g.strokeStyle = '#c02020'; g.stroke(); g.strokeStyle = '#1a3a8a'; } }); });
+    Fr(k, -X - 0.42, 4.4, PI / 2); k.box(gray, 2.5, 1.5, 0.05, [0, 1.9, 0]); plane(grp, basic(0xb8bcb8, { map: wb }), 2.36, 1.38, [-X - 0.38, 1.9, 4.4], [0, PI / 2, 0]); k.box(gray, 2.5, 0.05, 0.12, [0, 1.14, 0.06]);
+    // серверная стойка и растения (правая стена)
+    Fr(k, X, -4.6, -PI / 2); k.box(dark, 0.8, 2.1, 0.8, [0, 1.05, 0]); for (let j = 0; j < 8; j++) k.box(gray, 0.68, 0.16, 0.02, [0, 0.3 + j * 0.22, 0.4]);
+    const leds = []; for (let j = 0; j < 8; j++) for (let i = 0; i < 3; i++) leds.push(glowSprite(grp, [X - 0.42, 0.3 + j * 0.22, -4.6 - 0.24 + i * 0.09], 0.07, i === 2 ? 0xffb020 : 0x30ff60, 0.9));
+    const plant = (x, z, s) => { Fr(k, x, z, 0); k.cyl(pot, 0.24 * s, 0.18 * s, 0.4 * s, [0, 0.2 * s, 0], null, 12); for (let i = 0; i < 9; i++) { const a = i * 0.7, t = 0.35 + (i % 3) * 0.2; k.sph(green, 0.12 * s, [Math.sin(a) * t * 0.5 * s, (0.6 + t * 1.1) * s, Math.cos(a) * t * 0.5 * s], [0.5, 2.6, 1], [0.5 * Math.cos(a), a, -0.5 * Math.sin(a)]); } };
+    plant(X - 0.3, -2.6, 1.2); plant(X - 0.3, 6.6, 1); plant(-X + 0.3, 6.9, 1.3);
+    // диван для посетителей, столик с журналами, вешалка, урны
+    Fr(k, X - 0.25, 3.2, -PI / 2); const lth = std(0x1c2228, { roughness: 0.45 }); k.box(lth, 2.4, 0.4, 0.8, [0, 0.3, 0]); k.box(lth, 2.4, 0.6, 0.2, [0, 0.75, -0.32]); [-1.25, 1.25].forEach(s => k.box(lth, 0.18, 0.62, 0.8, [s, 0.42, 0])); [-0.6, 0.6].forEach(s => k.box(std(0x242c34, { roughness: 0.5 }), 1.1, 0.12, 0.6, [s, 0.54, 0.06]));
+    Fr(k, X - 1.6, 3.2, 0); k.box(std(0x90a8b0, { roughness: 0.1, transparent: true, opacity: 0.5 }), 0.6, 0.03, 1.2, [0, 0.42, 0]); [[-0.25, -0.5], [0.25, -0.5], [-0.25, 0.5], [0.25, 0.5]].forEach(([a, b]) => k.cyl(gray, 0.02, 0.02, 0.42, [a, 0.21, b], null, 6)); k.box(paper, 0.22, 0.02, 0.3, [0, 0.45, 0.2], [0, 0.3, 0]); k.box(red, 0.22, 0.015, 0.3, [0.05, 0.445, -0.25], [0, -0.2, 0]);
+    Fr(k, X - 0.4, 0.4, 0); k.cyl(dark, 0.03, 0.03, 1.8, [0, 0.9, 0], null, 8); k.cyl(dark, 0.25, 0.28, 0.04, [0, 0.02, 0], null, 12); for (let i = 0; i < 4; i++) k.cyl(dark, 0.015, 0.015, 0.3, [Math.sin(i * PI / 2) * 0.12, 1.72, Math.cos(i * PI / 2) * 0.12], [0.9 * Math.cos(i * PI / 2), 0, -0.9 * Math.sin(i * PI / 2)], 5); k.cyl(std(0x3a3226, { roughness: 0.9 }), 0.16, 0.28, 0.9, [0.14, 1.2, 0.1], null, 10, [1, 1, 0.45]); k.cyl(dark, 0.2, 0.2, 0.03, [-0.02, 1.86, 0], null, 14); k.cyl(dark, 0.12, 0.13, 0.12, [-0.02, 1.92, 0], null, 14);
+    [[-X + 0.4, 2.4], [X - 0.4, -1.4]].forEach(([x, z]) => { Fr(k, x, z, 0); k.cyl(dark, 0.17, 0.13, 0.36, [0, 0.18, 0], null, 12); k.sph(paper, 0.07, [0.03, 0.36, 0]); k.sph(paper, 0.06, [-0.05, 0.34, 0.05]); });
+    // часы на стене
+    const clk = cv(128, 128, g => { g.fillStyle = '#e8e8e4'; g.beginPath(); g.arc(64, 64, 60, 0, 7); g.fill(); g.strokeStyle = '#111'; g.lineWidth = 6; g.stroke(); for (let i = 0; i < 12; i++) { const a = i * PI / 6; g.lineWidth = 3; g.beginPath(); g.moveTo(64 + Math.sin(a) * 46, 64 - Math.cos(a) * 46); g.lineTo(64 + Math.sin(a) * 54, 64 - Math.cos(a) * 54); g.stroke(); } g.lineWidth = 5; g.beginPath(); g.moveTo(64, 64); g.lineTo(64, 24); g.moveTo(64, 64); g.lineTo(40, 76); g.stroke(); });
+    plane(grp, basic(0xb0b0b0, { map: clk, transparent: true }), 0.55, 0.55, [X + 0.4, 2.7, 0.4], [0, -PI / 2, 0]);
+    k.build(grp);
+    const up = res.update; res.update = function (t, dt, lk, kk, look) { if (up) up.call(this, t, dt, lk, kk, look); leds.forEach((l, i) => { l.material.opacity = ((t / 180 + i * 7.3) % 5) < 3.4 ? 0.9 : 0.1; }); led.material.opacity = 0.5 + 0.4 * Math.sin(t / 600); };
+    return res;
+  }
+
+  function extraPrison(res) {
+    const grp = res.group, k = new Kit(), X = 9.3, Z = 7.9;
+    const steel = std(0x5a6066, { roughness: 0.45, metalness: 0.7 }), dark = std(0x16181a, { roughness: 0.6 }), wood = std(0x5a4630, { roughness: 0.85 }), orange = std(0xd86a1a, { roughness: 0.85 }), white = std(0xc8c8c0, { roughness: 0.7 }), red = std(0xa82020, { roughness: 0.5 }), yellow = std(0xd8b020, { roughness: 0.6 }), rubber = std(0x101010, { roughness: 0.9 });
+    // скамьи и штанга (спортуголок)
+    Fr(k, -X + 1.4, 3.6, PI / 2); k.box(rubber, 0.45, 0.1, 1.5, [0, 0.5, 0]); [[-0.18, -0.6], [0.18, -0.6], [-0.18, 0.6], [0.18, 0.6]].forEach(([a, b]) => k.cyl(steel, 0.025, 0.025, 0.46, [a, 0.23, b], null, 6)); [-0.5, 0.5].forEach(s => k.cyl(steel, 0.03, 0.03, 1.1, [s, 0.55, -0.6], null, 6)); k.cyl(steel, 0.022, 0.022, 1.9, [0, 1.08, -0.6], [0, 0, PI / 2], 8); [-0.78, 0.78].forEach(s => { k.cyl(rubber, 0.24, 0.24, 0.07, [s, 1.08, -0.6], [0, 0, PI / 2], 16); k.cyl(rubber, 0.18, 0.18, 0.05, [s + Math.sign(s) * 0.07, 1.08, -0.6], [0, 0, PI / 2], 16); });
+    [[-X + 0.8, 5.4], [-X + 1.3, 5.7], [-X + 0.7, 6.1]].forEach(([x, z], i) => { Fr(k, x, z, i); k.cyl(steel, 0.02, 0.02, 0.36, [0, 0.09, 0], [0, 0, PI / 2], 6); [-0.17, 0.17].forEach(s => k.cyl(rubber, 0.09, 0.09, 0.07, [s, 0.09, 0], [0, 0, PI / 2], 10)); });
+    // баскетбольное кольцо на правой стене и мяч
+    Fr(k, X + 0.55, 2.0, -PI / 2); k.box(white, 1.5, 1.0, 0.05, [0, 3.5, 0]); k.box(red, 0.5, 0.36, 0.01, [0, 3.3, 0.03]); k.box(white, 0.42, 0.28, 0.012, [0, 3.3, 0.032]); k.tor(orange, 0.24, 0.018, 0, [0, 3.1, 0.3], [PI / 2, 0, 0]); for (let i = 0; i < 10; i++) { const a = i / 10 * 6.283; k.cyl(white, 0.006, 0.006, 0.4, [Math.sin(a) * 0.2, 2.9, 0.3 + Math.cos(a) * 0.2], [0.18 * Math.cos(a), 0, -0.18 * Math.sin(a)], 4); }
+    k.frame = null; k.sph(orange, 0.13, [X - 1.6, 0.13, 3.4]);
+    // столы столовой с подносами
+    [[5.6, 5.6, 0.3], [-4.6, 6.2, -0.2]].forEach(([x, z, ry]) => { Fr(k, x, z, ry); k.box(steel, 2.0, 0.06, 0.8, [0, 0.76, 0]); [-0.8, 0.8].forEach(s => { k.cyl(steel, 0.04, 0.04, 0.76, [s, 0.38, 0], null, 8); k.box(steel, 0.06, 0.04, 1.9, [s, 0.03, 0]); }); [-0.72, 0.72].forEach(s => { k.box(steel, 2.0, 0.05, 0.3, [0, 0.45, s]); }); [-0.5, 0.4].forEach((s, i) => { k.box(orange, 0.42, 0.02, 0.3, [s, 0.8, 0.1 * (i ? -1 : 1)], [0, 0.2 * i, 0]); k.cyl(white, 0.05, 0.04, 0.09, [s + 0.12, 0.855, 0], null, 10); k.cyl(white, 0.09, 0.07, 0.03, [s - 0.06, 0.825, 0], null, 12); }); });
+    // телефон-автомат, шкафчики, камера наблюдения, прожектор, сирена
+    Fr(k, -X - 0.5, -1.0, PI / 2); k.box(steel, 0.5, 0.75, 0.2, [0, 1.5, 0.1]); k.box(dark, 0.36, 0.2, 0.02, [0, 1.68, 0.21]); k.box(dark, 0.08, 0.3, 0.07, [-0.2, 1.5, 0.24]); for (let i = 0; i < 12; i++) k.box(white, 0.045, 0.045, 0.02, [-0.03 + (i % 3) * 0.07, 1.5 - Math.floor(i / 3) * 0.07, 0.21]); k.cyl(dark, 0.008, 0.008, 0.5, [-0.2, 1.15, 0.24], null, 4);
+    for (let i = 0; i < 5; i++) { Fr(k, -X - 0.3, -3.4 - i * 0.52, PI / 2); k.box(i % 2 ? std(0x3a5a6a, { roughness: 0.6, metalness: 0.3 }) : std(0x4a6a7a, { roughness: 0.6, metalness: 0.3 }), 0.5, 1.9, 0.5, [0, 0.95, 0]); for (let j = 0; j < 3; j++) k.box(dark, 0.3, 0.015, 0.01, [0, 1.6 + j * 0.05, 0.255]); k.box(yellow, 0.04, 0.07, 0.03, [0.17, 1.0, 0.26]); }
+    const cams = []; [[-X - 0.3, 5.2, 4.0, PI / 2], [X + 0.3, 5.2, -3.0, -PI / 2]].forEach(([x, y, z, ry]) => { Fr(k, x, z, ry, y); k.box(dark, 0.08, 0.08, 0.4, [0, 0, 0.2]); k.box(white, 0.16, 0.14, 0.36, [0, -0.12, 0.5], [0.5, 0.5, 0]); cams.push(glowSprite(grp, [x + Math.sin(ry) * 0.7, y - 0.22, z + Math.cos(ry) * 0.7], 0.12, 0xff2020, 1)); });
+    k.frame = null; k.cyl(red, 0.14, 0.16, 0.2, [0, 5.9, Z + 0.3], null, 12); const siren = glowSprite(grp, [0, 5.9, Z + 0.1], 1.2, 0xff2020, 0);
+    // бочки, швабра с ведром, жёлтая табличка
+    [[X - 0.8, -6.6], [X - 1.5, -6.9], [X - 0.9, -5.8]].forEach(([x, z], i) => { k.cyl(i === 1 ? std(0x2a4a7a, { roughness: 0.6, metalness: 0.4 }) : steel, 0.3, 0.3, 0.9, [x, 0.45, z], null, 14); [0.25, 0.65].forEach(y => k.cyl(dark, 0.31, 0.31, 0.03, [x, y, z], null, 14)); });
+    Fr(k, X - 0.9, 6.6, 0.4); k.cyl(yellow, 0.2, 0.16, 0.3, [0, 0.15, 0], null, 12); k.cyl(wood, 0.016, 0.016, 1.5, [0.06, 0.8, 0], [0, 0, -0.12], 6); k.box(white, 0.3, 0.06, 0.1, [0, 0.08, 0]);
+    Fr(k, X - 2.2, 6.2, -0.5); [-1, 1].forEach(s => k.box(yellow, 0.34, 0.62, 0.02, [0, 0.3, s * 0.1], [s * 0.3, 0, 0]));
+    k.build(grp);
+    const up = res.update; res.update = function (t, dt, lk, kk, look) { if (up) up.call(this, t, dt, lk, kk, look); cams.forEach((c, i) => { c.material.opacity = Math.sin(t / 500 + i * 2) > 0 ? 1 : 0.1; }); siren.material.opacity = look === 'night' ? 0.35 + 0.35 * Math.sin(t / 260) : 0; };
+    return res;
+  }
+
+  function extraRuins(res) {
+    const grp = res.group, k = new Kit(), R = rng(555), X = 10.2, Z = 8.2;
+    const rust = std(0x6a3a22, { roughness: 0.85, metalness: 0.3 }), rustD = std(0x3a2216, { roughness: 0.9 }), dark = std(0x121212, { roughness: 0.8 }), wood = std(0x5a4a36, { roughness: 0.95 }), cloth = std(0x4a5a3a, { roughness: 1 }), glass = std(0x7a9098, { roughness: 0.15, transparent: true, opacity: 0.4 }), steel = std(0x70767a, { roughness: 0.5, metalness: 0.6 }), blue = std(0x2a4a6a, { roughness: 0.7, metalness: 0.3 }), green = std(0x3a5a2a, { roughness: 0.9 });
+    // остов автомобиля
+    Fr(k, -6.6, 5.2, 0.9); k.box(rust, 1.7, 0.5, 3.9, [0, 0.6, 0]); k.box(rust, 1.5, 0.55, 1.9, [0, 1.12, -0.2]); k.box(glass, 1.4, 0.4, 0.04, [0, 1.12, 0.78], [-0.45, 0, 0]); k.box(dark, 1.52, 0.36, 1.3, [0, 1.14, -0.2]); k.box(rustD, 1.6, 0.06, 1.2, [0, 0.95, 1.45], [0.5, 0, 0]); k.box(dark, 1.3, 0.3, 0.8, [0, 0.7, 1.4]);
+    [[-0.85, 1.25, 1], [0.85, 1.25, 0], [-0.85, -1.25, 1], [0.85, -1.25, 1]].forEach(([a, b, tire]) => { if (tire) k.cyl(dark, 0.36, 0.36, 0.24, [a, 0.36, b], [0, 0, PI / 2], 14); else { k.cyl(rustD, 0.2, 0.2, 0.2, [a, 0.36, b], [0, 0, PI / 2], 10); k.box(wood, 0.3, 0.3, 0.4, [a, 0.12, b]); } }); [-0.6, 0.6].forEach(s => k.sph(std(0x9a9a80, { roughness: 0.3 }), 0.13, [s, 0.68, 1.94], [1, 1, 0.3]));
+    // бочки с огнём
+    const fires = []; [[6.4, 4.6], [-3.6, -6.4]].forEach(([x, z]) => { k.frame = null; k.cyl(rust, 0.36, 0.33, 0.95, [x, 0.48, z], null, 14); [0.25, 0.7].forEach(y => k.cyl(rustD, 0.37, 0.37, 0.04, [x, y, z], null, 14)); fireAt(grp, fires, x, 0.95, z, 1.1); });
+    // поддоны, ящики, покрышки
+    [[7.6, -4.6, 0.2, 3], [3.4, 6.9, 1.2, 2], [-8.4, -2.0, 0.6, 4]].forEach(([x, z, ry, n]) => { for (let j = 0; j < n; j++) { Fr(k, x + (R() - 0.5) * 0.15, z + (R() - 0.5) * 0.15, ry + (R() - 0.5) * 0.3, j * 0.16); for (let i = 0; i < 5; i++) k.box(wood, 0.2, 0.03, 1.2, [-0.5 + i * 0.25, 0.14, 0]); [-0.5, 0, 0.5].forEach(s => k.box(wood, 1.2, 0.1, 0.1, [0, 0.07, s])); } });
+    Fr(k, 7.6, -4.6, 0.5, 0.5); k.box(wood, 0.7, 0.6, 0.7, [0, 0.3, 0]); k.box(rustD, 0.74, 0.05, 0.74, [0, 0.3, 0]);
+    // старый диван и телевизор
+    Fr(k, 8.6, 0.6, -PI / 2 + 0.15); k.box(cloth, 2.2, 0.38, 0.9, [0, 0.3, 0]); k.box(cloth, 2.2, 0.7, 0.22, [0, 0.7, -0.36], [-0.12, 0, 0]); [-1.15, 1.15].forEach(s => k.box(cloth, 0.2, 0.6, 0.9, [s, 0.4, 0])); k.box(std(0x6a5a3a, { roughness: 1 }), 0.7, 0.14, 0.6, [-0.5, 0.56, 0.05], [0, 0.2, 0.1]); k.cyl(steel, 0.02, 0.02, 0.3, [0.5, 0.6, 0.2], [0.5, 0, 0.4], 5);
+    Fr(k, 6.6, 0.9, PI / 2 + 0.3); k.box(wood, 0.8, 0.4, 0.5, [0, 0.2, 0]); k.box(dark, 0.7, 0.55, 0.5, [0, 0.68, 0]); const tvM = basic(0x9ab0c0, { map: cv(64, 48, g => { for (let i = 0; i < 3072; i++) { const v = Math.random() * 255 | 0; g.fillStyle = `rgb(${v},${v},${v})`; g.fillRect(i % 64, i / 64 | 0, 1, 1); } }) }); const tv = plane(grp, tvM, 0.52, 0.4, new T.Vector3(0, 0.7, 0.256).applyMatrix4(k.frame).toArray(), [0, PI / 2 + 0.3, 0]); [-1, 1].forEach(s => k.cyl(steel, 0.006, 0.006, 0.5, [s * 0.12, 1.18, -0.1], [0, 0, -s * 0.5], 4));
+    // тележка из супермаркета
+    Fr(k, -8.0, -6.0, 2.2); [[-0.25, 0.42], [0.25, 0.42], [-0.25, 0.92], [0.25, 0.92]].forEach(([a, y]) => k.cyl(steel, 0.008, 0.008, 0.9, [a, y, 0], [PI / 2, 0, 0], 4)); for (let i = 0; i < 7; i++) { k.cyl(steel, 0.006, 0.006, 0.5, [-0.25, 0.67, -0.45 + i * 0.15], null, 4); k.cyl(steel, 0.006, 0.006, 0.5, [0.25, 0.67, -0.45 + i * 0.15], null, 4); } for (let i = 0; i < 4; i++) { k.cyl(steel, 0.006, 0.006, 0.5, [0, 0.42, -0.4 + i * 0.27], [0, 0, PI / 2], 4); } k.cyl(std(0xa02020, { roughness: 0.6 }), 0.015, 0.015, 0.52, [0, 1.02, -0.55], [0, 0, PI / 2], 6); [[-0.22, -0.4], [0.22, -0.4], [-0.22, 0.4], [0.22, 0.4]].forEach(([a, b]) => { k.cyl(steel, 0.008, 0.008, 0.34, [a, 0.24, b], null, 4); k.cyl(dark, 0.05, 0.05, 0.03, [a, 0.05, b], [0, 0, PI / 2], 8); });
+    // арматура из пола, трубы, мешки, сорняки, бутылки
+    k.frame = null; for (let i = 0; i < 10; i++) { const x = -1 + R() * 3 + 7.0 - 14 * (i % 2), z = -7.2 + R() * 1.2; k.cyl(rustD, 0.012, 0.012, 0.5 + R() * 0.9, [x, 0.4, z], [(R() - 0.5) * 0.6, 0, (R() - 0.5) * 0.6], 4); }
+    [[-5.4, -7.3, 0.1], [-5.2, -6.9, -0.05], [-5.3, -7.1, 0.02]].forEach(([x, z, ry], i) => { Fr(k, x, z, ry, i === 2 ? 0.36 : 0); k.cyl(i === 1 ? blue : rust, 0.19, 0.19, 3.2, [0, 0.19, 0], [0, 0, PI / 2], 12); k.cyl(dark, 0.16, 0.16, 3.22, [0, 0.19, 0], [0, 0, PI / 2], 10); });
+    [[2.2, -7.2], [2.9, -7.0], [2.5, -7.25]].forEach(([x, z], i) => { Fr(k, x, z, i * 0.7, i === 2 ? 0.32 : 0); k.sph(std(0x8a8474, { roughness: 1 }), 0.4, [0, 0.18, 0], [1.15, 0.45, 0.75]); });
+    for (let i = 0; i < 46; i++) { const a = R() * 6.283, r = 5.6 + R() * 4.6, x = Math.sin(a) * Math.min(r, X - 0.5), z = Math.cos(a) * Math.min(r, Z - 0.4); const n = 3 + (R() * 3 | 0); for (let j = 0; j < n; j++) k.cyl(green, 0.004, 0.03, 0.3 + R() * 0.35, [x + (R() - 0.5) * 0.2, 0.18, z + (R() - 0.5) * 0.2], [(R() - 0.5) * 0.9, R() * 3, (R() - 0.5) * 0.9], 3); }
+    const bot = std(0x2a5a2a, { roughness: 0.15, transparent: true, opacity: 0.7 }); for (let i = 0; i < 7; i++) { const x = 5.6 + R() * 2.6, z = 2.2 + R() * 1.6, lay = R() < 0.5; k.cyl(bot, 0.04, 0.04, 0.2, [x, lay ? 0.04 : 0.1, z], lay ? [PI / 2, 0, R() * 3] : null, 8); if (!lay) k.cyl(bot, 0.015, 0.03, 0.1, [x, 0.25, z], null, 6); }
+    // цепи с крюком и провисшие кабели
+    const hook = new T.Group(); hook.position.set(-2.6, 6.6, 3.8); const hk = new Kit(); for (let i = 0; i < 14; i++) hk.tor(steel, 0.05, 0.014, 0, [0, -i * 0.14, 0], [0, i % 2 ? PI / 2 : 0, 0]); hk.tor(rustD, 0.14, 0.03, 0, [0, -2.1, 0], null, [1, 1, 1]); hk.box(rustD, 0.1, 0.14, 0.1, [0, -1.94, 0]); hk.build(hook); grp.add(hook);
+    for (let c = 0; c < 2; c++) for (let i = 0; i < 12; i++) { const t0 = i / 12, t1 = (i + 1) / 12, f = t => [-9 + t * 18, 5.6 - Math.sin(t * PI) * (1.2 + c * 0.5), -5 + c * 9 + t * 1.5]; const a = f(t0), b = f(t1), dx = b[0] - a[0], dy = b[1] - a[1], L = Math.hypot(dx, dy); k.frame = null; k.cyl(dark, 0.014, 0.014, L, [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, a[2]], [0, 0, Math.atan2(dy, dx) - PI / 2], 4); }
+    k.build(grp);
+    const up = res.update; res.update = function (t, dt, lk, kk, look) { if (up) up.call(this, t, dt, lk, kk, look); fireTick(fires, t); hook.rotation.z = Math.sin(t / 1400) * 0.07; hook.rotation.x = Math.sin(t / 1900) * 0.04; tvM.map.offset.set(Math.random(), Math.random()); tvM.color.setScalar(0.5 + Math.random() * 0.3); };
+    return res;
+  }
+
   const LOCS = [
     { key: 'club', name: 'Клуб', build: buildClub },
-    { key: 'office', name: 'Мрачный офис', build: buildOffice },
-    { key: 'prison', name: 'Тюрьма', build: buildPrison },
+    { key: 'office', name: 'Мрачный офис', build: () => extraOffice(buildOffice()) },
+    { key: 'prison', name: 'Тюрьма', build: () => extraPrison(buildPrison()) },
     { key: 'cemetery', name: 'Кладбище', build: buildCemetery },
-    { key: 'ruins', name: 'Заброшка', build: buildRuins },
+    { key: 'ruins', name: 'Заброшка', build: () => extraRuins(buildRuins()) },
+    { key: 'casino', name: 'Казино', build: buildCasino },
+    { key: 'library', name: 'Библиотека', build: buildLibrary },
+    { key: 'ship', name: 'Корабль', build: buildShip },
+    { key: 'japan', name: 'Японский ресторан', build: buildJapan },
+    { key: 'cellar', name: 'Винный погреб', build: buildCellar },
+    { key: 'mansion', name: 'Особняк', build: buildMansion },
+    { key: 'roof', name: 'Крыша небоскрёба', build: buildRoof },
   ];
 
   return {
@@ -4301,7 +4889,7 @@ function skipAct() {
 }
 
 /* ---------- HUD ---------- */
-const LOC_NAMES = ['Клуб', 'Мрачный офис', 'Тюрьма', 'Кладбище', 'Заброшка'];
+const LOC_NAMES = ['Клуб', 'Мрачный офис', 'Тюрьма', 'Кладбище', 'Заброшка', 'Казино', 'Библиотека', 'Корабль', 'Японский ресторан', 'Винный погреб', 'Особняк', 'Крыша небоскрёба'];
 function phaseLabel(v) {
   const me = v.me || {}, ln = v.loc != null && LOC_NAMES[v.loc] ? ' · ' + LOC_NAMES[v.loc] : '';
   switch (v.phase) {
@@ -4478,7 +5066,7 @@ function renderLobby(v) {
         <label>Голосование<select id="selVote">${[20, 30, 45, 60].map(x => `<option value="${x}">${x} сек</option>`).join('')}</select></label></div>
         <div class="rowline"><span>Показывать роль погибших</span><button class="sw" id="swReveal" role="switch" aria-label="Показывать роль погибших"></button></div>
         <div class="rowline"><span>Выбывшие могут говорить днём <small class="muted">— ночью они молчат</small></span><button class="sw" id="swDeadTalk" role="switch" aria-label="Выбывшие могут говорить днём"></button></div>
-        <div class="rowline"><span>Менять локацию каждый раунд <small class="muted">— клуб, мрачный офис, тюрьма, кладбище, заброшка</small></span><button class="sw" id="swLoc" role="switch" aria-label="Менять локацию каждый раунд"></button></div></div>
+        <div class="rowline"><span>Новая локация в каждой игре <small class="muted">— 12 мест: клуб, казино, библиотека, корабль, особняк, крыша небоскрёба и другие</small></span><button class="sw" id="swLoc" role="switch" aria-label="Менять локацию каждый раунд"></button></div></div>
       <div class="summary" id="lbSummary"></div>
       <div style="margin-top:14px" id="lbStart"></div>
       <div class="microw"><span id="lbMic"></span><button class="btn" id="bMicL">Разрешить</button></div>
@@ -4579,7 +5167,7 @@ function showRules() {
     <p>Игроки сидят за одним столом. Ведущий — сама игра: он объявляет, кто просыпается, и озвучивает каждое действие. Ночью у всех чёрный экран; глаза открываются только у того, чья очередь.</p>
     <h3>Ночь</h3><p>Порядок: Паразит (только в первую ночь) → Путана → Мафия → Босс мафии → Маньяк → Шериф → Доктор → Телохранитель. Ночью никто никого не слышит — кроме мафии, она слышит друг друга.</p>
     <h3>Выбывшие</h3><p>Выбывшие игроки днём могут говорить — их слышат все, но голосовать они не могут. Ночью они спят вместе со всеми. Создатель комнаты может отключить это в лобби.</p>
-    <h3>Локации</h3><p>Каждый раунд стол переносится на новое место: клуб, мрачный офис, тюрьма, кладбище, заброшка. Создатель комнаты может отключить это в лобби.</p>
+    <h3>Локации</h3><p>Каждая игра проходит в одном месте, а следующая — уже в другом. Всего 12 локаций: клуб, мрачный офис, тюрьма, кладбище, заброшка, казино, библиотека, корабль, японский ресторан, винный погреб, особняк и крыша небоскрёба. В настройках это можно выключить — тогда игра всегда идёт в клубе.</p>
     <h3>Утро и день</h3><p>Ведущий объявляет, кто погиб. Днём все слышат всех и обсуждают, кто мафия. Выбывшие слушают молча.</p>
     <h3>Голосование</h3><p>После обсуждения каждый живой игрок голосует за того, кого изгнать, или за пропуск. Изгоняют того, у кого больше всего голосов. При равенстве или если за пропуск не меньше голосов — никто не уходит.</p>
     <h3>Победа</h3><ul><li>Мирные — когда в городе не осталось мафии и Маньяка.</li><li>Мафия — когда мафии не меньше, чем остальных (и Маньяк мёртв).</li><li>Маньяк — когда мафии не осталось и, кроме него, жив один игрок.</li></ul>
