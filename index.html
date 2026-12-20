@@ -353,7 +353,7 @@ function defaultSettings() {
 const clamp = (v, a, b, d) => { v = Number(v); return Number.isFinite(v) ? Math.min(b, Math.max(a, Math.round(v))) : d; };
 const team = r => (ROLES[r] ? ROLES[r].team : 'town');
 // Оценка длительности фразы ведущего (мс)
-const speakMs = t => 900 + String(t).length * 62;
+const speakMs = t => 900 + String(t).length * 68;
 const LOCATIONS = ['клуб', 'мрачный офис', 'тюрьма', 'кладбище', 'заброшка'];
 const cleanLook = l => (l && typeof l.skin === 'string' && /^[a-z]{2,12}$/.test(l.skin) ? { skin: l.skin, tone: clamp(l.tone, 0, 5, 1) } : null);
 
